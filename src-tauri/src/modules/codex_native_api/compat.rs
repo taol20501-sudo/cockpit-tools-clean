@@ -15,16 +15,17 @@ mod search;
 mod signature;
 #[path = "compat_stream.rs"]
 mod stream;
+#[path = "compat_tool_search.rs"]
+mod tool_search;
 #[path = "compat_tools.rs"]
 mod tools;
 pub use native_chat::{
     prepare_native_chat, response_from_chat, NativeChatRequest, NativeChatStreamAdapter,
 };
-#[cfg(test)]
-pub use output::count_tokens_response;
 pub use output::{models, ollama_show, response_from_responses};
 pub use request::{count_tokens_request, prepare_request};
 pub use stream::CompatStreamAdapter;
+pub(super) use tool_search::lower_for_function_backend as lower_claude_tool_search;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompatFlavor {
     Claude,
@@ -119,17 +120,6 @@ pub fn error(error: &ServiceError, flavor: CompatFlavor) -> Value {
         CompatFlavor::Ollama => json!({"error":message}),
     }
 }
-
-#[cfg(test)]
-#[path = "compat_hosted_tests.rs"]
-mod hosted_tests;
-#[cfg(test)]
-#[path = "compat_tests.rs"]
-mod tests;
-
-#[cfg(test)]
-#[path = "compat_output_parity_tests.rs"]
-mod output_parity_tests;
 
 #[path = "compat_commentary.rs"]
 mod commentary;

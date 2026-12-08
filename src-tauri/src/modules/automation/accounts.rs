@@ -10,6 +10,10 @@ pub(super) struct AccountSummary {
     name: Option<String>,
     plan: Option<String>,
     tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quota: Option<super::quotas::QuotaSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limit: Option<super::rate_limits::Summary>,
 }
 
 pub(super) trait AccountProjection {
@@ -26,6 +30,8 @@ macro_rules! project {
                     name: $name,
                     plan: $plan,
                     tags: Option::<Vec<String>>::from($account.tags.clone()).unwrap_or_default(),
+                    quota: None,
+                    rate_limit: None,
                 }
             }
         }
@@ -45,6 +51,19 @@ project!(
     |self| Some(self.email.clone()),
     self.account_name.clone(),
     self.plan_type.clone()
+);
+project!(
+    models::t3code::T3CodeAccount,
+    |self| Some(self.email.clone()),
+    self.display_name.clone(),
+    self.plan_type.clone()
+);
+#[cfg(target_os = "macos")]
+project!(
+    models::gemini_desktop::GeminiDesktopAccount,
+    |self| self.email.clone(),
+    self.display_name.clone(),
+    self.plan_tier.clone()
 );
 project!(
     models::claude::ClaudeAccount,
@@ -135,6 +154,10 @@ pub(super) async fn list(platform: Platform) -> Result<Vec<AccountSummary>, Fail
     use Platform::*;
     let list = match platform {
         Antigravity | AntigravityIde => commands::account::list_accounts().await.map(summaries),
+        #[cfg(target_os = "macos")]
+        GeminiDesktop => commands::gemini_desktop_accounts::list_gemini_desktop_accounts()
+            .await.map(summaries),
+        T3Code => return blocking(|| commands::t3code::list_t3code_accounts().map(summaries)).await,
         Codex => commands::codex::list_codex_accounts().await.map(summaries),
         Claude => commands::claude::list_claude_accounts()
             .await
@@ -158,10 +181,36 @@ pub(super) async fn list(platform: Platform) -> Result<Vec<AccountSummary>, Fail
             return blocking(|| commands::codebuddy::list_codebuddy_accounts().map(summaries)).await
         }
         CodebuddyCn => {
-            return blocking(|| commands::codebuddy_cn::list_codebuddy_cn_accounts().map(summaries))
-                .await
+            let mut accounts: Vec<AccountSummary> = blocking(|| {
+                let accounts = commands::codebuddy_cn::list_codebuddy_cn_accounts()?;
+                let now = chrono::Utc::now().timestamp_millis();
+                Ok(accounts
+                    .iter()
+                    .map(|account| {
+                        let mut summary = AccountProjection::summary(account);
+                        summary.quota = Some(super::quotas::codebuddy_cn(account, now, false));
+                        summary
+                    })
+                    .collect())
+            })
+            .await?;
+            if !accounts.is_empty() {
+                let account_ids: Vec<_> =
+                    accounts.iter().map(|account| account.id.as_str()).collect();
+                let mut evidence = super::rate_limits::read(&account_ids).await;
+                for account in &mut accounts {
+                    let records = evidence
+                        .as_mut()
+                        .and_then(|by_account| by_account.remove(&account.id));
+                    account.rate_limit = Some(super::rate_limits::summarize(records));
+                }
+            }
+            return Ok(accounts);
         }
         Qoder => return blocking(|| commands::qoder::list_qoder_accounts().map(summaries)).await,
+        QoderCn => {
+            return blocking(|| commands::qoder_cn::list_qoder_cn_accounts().map(summaries)).await
+        }
         Zcode => return blocking(|| commands::zcode::list_zcode_accounts().map(summaries)).await,
         Trae | TraeSolo | TraeCn | TraeSoloCn => {
             let kind = trae_kind(platform)?;
@@ -205,8 +254,17 @@ pub(super) async fn lookup<R: Send + 'static>(
     project: impl FnOnce(StoredAccount) -> R + Send + 'static,
 ) -> Result<R, Failure> {
     use Platform::*;
+    #[cfg(target_os = "macos")]
+    if platform == GeminiDesktop {
+        return modules::gemini_desktop_account::blocking(move |store| {
+            store.summary(&id).map(|account| project(StoredAccount::GeminiDesktop(account)))
+        }).await.map_err(Failure::host);
+    }
     blocking(move || {
         let account = match platform {
+            #[cfg(target_os = "macos")]
+            GeminiDesktop => unreachable!("Gemini Desktop uses the account store above"),
+            T3Code => project_loaded(modules::t3code_account::load_account(&id), StoredAccount::T3Code)?,
             Antigravity | AntigravityIde => {
                 StoredAccount::Antigravity(modules::account::load_account(&id)?)
             }
@@ -246,12 +304,21 @@ pub(super) async fn lookup<R: Send + 'static>(
             )?,
             CodebuddyCn => project_loaded(
                 modules::codebuddy_cn_account::load_account(&id),
-                StoredAccount::Codebuddy,
+                StoredAccount::CodebuddyCn,
             )?,
             Qoder => project_loaded(
                 modules::qoder_account::load_account(&id),
                 StoredAccount::Qoder,
             )?,
+            QoderCn => {
+                // The CN store reports real IO failures; only a missing file is
+                // "not found", so the automation reply keeps the distinction.
+                let store = modules::qoder_cn_account::QoderCnAccountStore::default_store()?;
+                let account = store
+                    .load_account(&id)?
+                    .ok_or_else(|| "account_not_found".to_string())?;
+                StoredAccount::Qoder(account)
+            }
             Zcode => project_loaded(
                 modules::zcode_account::load_account(&id),
                 StoredAccount::Zcode,
@@ -280,6 +347,9 @@ pub(super) async fn lookup<R: Send + 'static>(
 
 pub(super) enum StoredAccount {
     Antigravity(models::Account),
+    #[cfg(target_os = "macos")]
+    GeminiDesktop(models::gemini_desktop::GeminiDesktopAccount),
+    T3Code(models::t3code::T3CodeAccount),
     Codex(models::codex::CodexAccount),
     Claude(models::claude::ClaudeAccount),
     Zed(models::zed::ZedAccount),
@@ -289,6 +359,7 @@ pub(super) enum StoredAccount {
     Cursor(models::cursor::CursorAccount),
     Grok(models::grok::GrokAccountView),
     Codebuddy(models::codebuddy::CodebuddyAccount),
+    CodebuddyCn(models::codebuddy::CodebuddyAccount),
     Qoder(models::qoder::QoderAccount),
     Zcode(models::zcode::ZcodeAccount),
     Trae(models::trae::TraeAccount),

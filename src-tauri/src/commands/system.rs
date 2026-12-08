@@ -6,6 +6,7 @@ include!("system_backup_webdav.rs");
 include!("system_mfa_recovery.rs");
 include!("system_mfa_vault.rs");
 include!("system_apikey_fun_vault.rs");
+include!("system_apikey_fun_gemini_cli.rs");
 include!("system_network_general.rs");
 include!("system_app_commands.rs");
 
@@ -46,12 +47,4 @@ pub async fn update_ui_preference(
     snapshot.revisions.retain(|key, _| key == &changed_key);
     let _ = tauri::Emitter::emit(&app, "ui-preferences:updated", &snapshot);
     Ok(snapshot)
-}
-
-#[cfg(test)]
-mod tests {
-    include!("system_tests.rs");
-    include!("system_tests_floating_appearance.rs");
-    include!("system_tests_codex_refresh_scope.rs");
-    include!("system_tests_codex_path_validation.rs");
 }

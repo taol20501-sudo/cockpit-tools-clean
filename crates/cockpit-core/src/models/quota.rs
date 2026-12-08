@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+#[path = "antigravity_quota_summary.rs"]
+mod antigravity_quota_summary;
+#[path = "antigravity_quota_reset.rs"]
+mod antigravity_quota_reset;
+pub use antigravity_quota_summary::{QuotaSummaryGroup, QuotaSummaryWindow};
+
 /// 模型配额信息
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelQuota {
@@ -27,10 +33,15 @@ pub struct CreditInfo {
 pub struct QuotaData {
     pub models: Vec<ModelQuota>,
     pub last_updated: i64,
+    /// Entire snapshot retained after an empty refresh, including models and credits.
+    #[serde(default)]
+    pub quota_data_stale: bool,
     #[serde(default)]
     pub quota_summary_stale: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_summary_updated_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_summary_groups: Option<Vec<QuotaSummaryGroup>>,
     #[serde(default)]
     pub is_forbidden: bool,
     /// 订阅等级 (FREE/PRO/ULTRA)
@@ -53,8 +64,10 @@ impl QuotaData {
         Self {
             models: Vec::new(),
             last_updated: chrono::Utc::now().timestamp(),
+            quota_data_stale: false,
             quota_summary_stale: false,
             quota_summary_updated_at: None,
+            quota_summary_groups: None,
             is_forbidden: false,
             subscription_tier: None,
             credits: Vec::new(),

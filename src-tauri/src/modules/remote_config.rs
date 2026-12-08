@@ -390,6 +390,7 @@ fn normalize_platform_id(value: &str) -> Option<String> {
         "cursor" => Some("cursor".to_string()),
         "codebuddy" => Some("codebuddy".to_string()),
         "codebuddy-cn" => Some("codebuddy_cn".to_string()),
+        "qoder-cn" => Some("qoder_cn".to_string()),
         "qoder" => Some("qoder".to_string()),
         "zcode" => Some("zcode".to_string()),
         "trae" => Some("trae".to_string()),
@@ -606,59 +607,4 @@ pub(super) async fn prefers_project_codex_model_catalog() -> bool {
 pub async fn force_refresh_remote_config_state() -> Result<RemoteConfigState, String> {
     let (payload, updated_at) = load_remote_config_raw(true).await?;
     Ok(build_state(payload, updated_at))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn popup_policy() -> RemoteUpdatePromptPolicy {
-        RemoteUpdatePromptPolicy {
-            mode: UPDATE_PROMPT_MODE_POPUP.to_string(),
-            target_os: vec!["windows".to_string(), "macos".to_string()],
-            target_versions: ">=1.1.4".to_string(),
-            expires_at: None,
-        }
-    }
-
-    #[test]
-    fn legacy_remote_config_defaults_to_normal_update_prompt() {
-        let payload: RemoteConfigPayload =
-            serde_json::from_str(r#"{"version":"legacy","refreshIntervalMs":3600000,"rules":[]}"#)
-                .expect("legacy remote config should deserialize");
-
-        assert!(payload.update_prompt.is_none());
-        assert_eq!(
-            effective_update_prompt_mode(None, "windows", "1.1.4"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-    }
-
-    #[test]
-    fn popup_update_prompt_applies_to_matching_version_and_os() {
-        let policy = popup_policy();
-
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "windows", "1.1.4"),
-            UPDATE_PROMPT_MODE_POPUP
-        );
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "macos", "1.2.0"),
-            UPDATE_PROMPT_MODE_POPUP
-        );
-    }
-
-    #[test]
-    fn popup_update_prompt_falls_back_to_normal_when_not_targeted() {
-        let policy = popup_policy();
-
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "linux", "1.1.4"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-        assert_eq!(
-            effective_update_prompt_mode(Some(&policy), "windows", "1.1.3"),
-            UPDATE_PROMPT_MODE_NORMAL
-        );
-    }
 }

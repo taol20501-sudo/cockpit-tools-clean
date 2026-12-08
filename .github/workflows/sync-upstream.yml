@@ -36,7 +36,7 @@ jobs:
       - name: Set up Node.js for Clean merge drivers and checks
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Configure Git merge identity and Clean merge rules
         run: |
@@ -47,17 +47,29 @@ jobs:
           git config merge.clean-tauri-config.name "merge upstream Tauri config while preserving Clean identity and updater"
           git config merge.clean-tauri-config.driver "node scripts/merge-clean-tauri-config.cjs %O %A %B %L %P"
 
-      - name: Fetch upstream
+      - name: Fetch latest stable upstream release
+        id: upstream
         run: |
+          set -euo pipefail
+          tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq '.tag_name')"
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected upstream release tag: ${tag}"
+            exit 1
+          fi
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
-          git fetch --no-tags upstream main
+          git fetch --no-tags upstream "refs/tags/${tag}"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse 'FETCH_HEAD^{commit}')" >> "$GITHUB_OUTPUT"
 
       - name: Merge upstream into a review branch
         id: merge
+        env:
+          UPSTREAM_TAG: ${{ steps.upstream.outputs.tag }}
+          UPSTREAM_COMMIT: ${{ steps.upstream.outputs.commit }}
         run: |
-          if git merge-base --is-ancestor upstream/main origin/main; then
+          if git merge-base --is-ancestor "${UPSTREAM_COMMIT}" origin/main; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "Clean main already contains the latest upstream commit." >> "$GITHUB_STEP_SUMMARY"
+            echo "Clean main already contains upstream ${UPSTREAM_TAG}." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
@@ -66,7 +78,7 @@ jobs:
           # fork-owned definitions and their release workflow regression test,
           # including paths that upstream adds, deletes, or renames.
           owned_paths=(.github/workflows .github/actions scripts/release/release_workflow.test.cjs)
-          if ! git merge --no-ff --no-commit upstream/main; then
+          if ! git merge --no-ff --no-commit "${UPSTREAM_COMMIT}"; then
             git rev-parse --verify MERGE_HEAD >/dev/null || exit 1
           fi
           git restore --source=HEAD --staged --worktree -- "${owned_paths[@]}" || exit 1
@@ -80,7 +92,7 @@ jobs:
               if [ -z "${existing_issue}" ]; then
                 gh issue create \
                   --title "Upstream sync needs manual resolution" \
-                  --body "The scheduled merge from \`${UPSTREAM_REPOSITORY}:main\` conflicted with Clean changes. Conflicting files: ${conflicts}. No change was pushed to \`main\`."
+                  --body "The scheduled merge from \`${UPSTREAM_REPOSITORY}:${UPSTREAM_TAG}\` conflicted with Clean changes. Conflicting files: ${conflicts}. No change was pushed to \`main\`."
               else
                 gh issue comment "${existing_issue}" \
                   --body "The latest scheduled sync still conflicts. Conflicting files: ${conflicts}."
@@ -92,9 +104,13 @@ jobs:
           fi
 
           git diff --cached --exit-code -- "${owned_paths[@]}" || exit 1
+          merged_version="$(node -p "require('./package.json').version")" || exit 1
+          if [ "v${merged_version}" != "${UPSTREAM_TAG}" ]; then
+            echo "::error::Merged package version does not match ${UPSTREAM_TAG}"
+            exit 1
+          fi
           git commit --no-edit || exit 1
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "upstream_sha=$(git rev-parse upstream/main)" >> "$GITHUB_OUTPUT"
 
       - name: Run Clean edition regression gate
         run: |

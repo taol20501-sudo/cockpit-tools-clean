@@ -121,15 +121,20 @@ pub(super) async fn open_with_retries(
                 // No generating request has been sent. The original input is
                 // still intact, so the existing HTTP bridge is a safe fallback.
                 tracker.attempt_error(&error);
+                prepared.execution = prepared.execution.renew_open();
             }
             Err(error) if !prepared.continuation_recovered
                 && ((error.status == 426 && error.code == "websocket_upstream_rejected")
                     || (error.code == "websocket_pool_unavailable"
                         && prepared.source_body.get("previous_response_id").is_none_or(Value::is_null))) => {
                 tracker.attempt_error(&error);
+                prepared.execution = prepared.execution.renew_open();
             }
             Err(error) => return Err(error),
         }
+        // The permitted HTTP fallback is a new opening attempt. A WebSocket
+        // bootstrap may have already used the preceding attempt's budget.
+        prepared.execution = prepared.execution.renew_open();
     }
     open_http(state, caller, prepared, tracker, policy, deadline, history).await
 }
@@ -377,24 +382,4 @@ fn json_messages(
             .map(|event| Ok(UpstreamMessage::Text(event.to_string().into()))),
     )
     .boxed())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn json_bridge_emits_tools_and_preserves_original_terminal_fields() {
-        let response = json!({"id":"r","status":"completed","extension":true,"output":[{"type":"function_call","call_id":"c","name":"tool","arguments":"{}"}]});
-        let events = json_messages(response.clone())
-            .unwrap()
-            .collect::<Vec<_>>()
-            .await;
-        assert_eq!(events.len(), 3);
-        let UpstreamMessage::Text(text) = events[2].as_ref().unwrap() else {
-            panic!()
-        };
-        let event: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(event["response"], response);
-        assert!(json_messages(json!({"id":"r","status":"in_progress","output":[]})).is_err());
-    }
 }

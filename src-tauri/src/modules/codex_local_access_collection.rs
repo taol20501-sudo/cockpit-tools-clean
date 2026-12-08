@@ -113,15 +113,48 @@ fn load_collection_for_runtime_from_path(
     };
     if !parsed.native_gateway_default_migrated
         || parsed.gateway_mode != CodexLocalAccessGatewayMode::Native
+        || has_active_chatgpt_plan_members(&parsed)
     {
         // Only cold runtime initialization may migrate. Catalog and import reads
         // must not modify the configuration underlying their revision snapshots.
-        return migrate_native_gateway_default_on_disk(path).map(Some);
+        return migrate_gateway_defaults_on_disk(path).map(Some);
     }
     Ok(Some(parsed))
 }
 
-fn migrate_native_gateway_default_on_disk(
+fn has_active_chatgpt_plan_members(collection: &CodexLocalAccessCollection) -> bool {
+    !crate::modules::chatgpt_plan::AUTHORIZATION_ENABLED
+        && (!collection.official_account_bindings.is_empty()
+            || collection.account_ids.iter().any(|id| {
+                is_hidden_chatgpt_plan_member(id) && !collection.paused_account_ids.contains(id)
+            }))
+}
+
+fn apply_codex_local_only(collection: &mut CodexLocalAccessCollection) -> Result<bool, String> {
+    if !has_active_chatgpt_plan_members(collection) {
+        return Ok(false);
+    }
+    for id in std::mem::take(&mut collection.official_account_bindings).into_keys() {
+        if let Some(policy) = collection.chatgpt_plan_codex_image_policies.remove(&id) {
+            collection.image_generation_account_policies.insert(id, policy);
+        }
+    }
+    // A projection without an original Codex member has no local credential.
+    // Keep its ID and scopes intact so pausing it cannot broaden a client key.
+    for id in &collection.account_ids {
+        if is_hidden_chatgpt_plan_member(id) && !collection.paused_account_ids.contains(id) {
+            collection.paused_account_ids.push(id.clone());
+        }
+    }
+    collection.chatgpt_plan_service_revision = collection
+        .chatgpt_plan_service_revision
+        .checked_add(1)
+        .ok_or("CHATGPT_PLAN_SERVICE_CHANGED")?;
+    collection.updated_at = now_ms();
+    Ok(true)
+}
+
+fn migrate_gateway_defaults_on_disk(
     path: &Path,
 ) -> Result<CodexLocalAccessCollection, String> {
     let mut loaded = None;
@@ -136,10 +169,72 @@ fn migrate_native_gateway_default_on_disk(
         } else {
             current.to_string()
         };
-        loaded = Some(serde_json::from_str(&content).map_err(|error| error.to_string())?);
-        Ok(content)
+        let mut next: CodexLocalAccessCollection =
+            serde_json::from_str(&content).map_err(|error| error.to_string())?;
+        if !apply_codex_local_only(&mut next)? {
+            loaded = Some(next);
+            return Ok(content);
+        }
+        let mut document: Value = serde_json::from_str(&content).map_err(|error| error.to_string())?;
+        let updated = serde_json::to_value(&next).map_err(|error| error.to_string())?;
+        let fields = document.as_object_mut().ok_or("Invalid API service configuration")?;
+        for key in [
+            "officialAccountBindings", "pausedAccountIds", "imageGenerationAccountPolicies",
+            "chatgptPlanCodexImagePolicies", "chatgptPlanServiceRevision", "updatedAt",
+        ] {
+            match updated.get(key) {
+                Some(value) => { fields.insert(key.into(), value.clone()); }
+                None => { fields.remove(key); }
+            }
+        }
+        loaded = Some(next);
+        serde_json::to_string_pretty(&document).map_err(|error| error.to_string())
     })?;
     loaded.ok_or_else(|| "API service configuration is missing".to_string())
+}
+
+#[cfg(test)]
+#[test]
+fn old_official_members_switch_to_local_without_losing_membership_or_scopes() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("collection.json");
+    let persisted = json!({
+        "enabled": true, "port": 53823, "apiKey": "fixture",
+        "accountIds": ["source", "other", "chatgpt_plan_legacy"],
+        "apiKeys": [{"id": "scoped", "label": "Scoped", "key": "fixture-scope", "accountIds": ["chatgpt_plan_legacy"]}],
+        "createdAt": 0, "updatedAt": 0,
+        "nativeGatewayDefaultMigrated": true, "gatewayMode": "native",
+        "officialAccountBindings": {"source": "registration"},
+        "officialAccountSourceIds": {"chatgpt_plan_legacy": "source"},
+        "pausedAccountIds": ["other"],
+        "imageGenerationAccountPolicies": {"source": "disabled"},
+        "chatgptPlanCodexImagePolicies": {"source": "enabled"},
+        "chatgptPlanServiceRevision": 5,
+        "futureField": {"value": "keep"}
+    });
+    std::fs::write(&path, persisted.to_string()).unwrap();
+    let loaded = load_collection_for_runtime_from_path(&path).unwrap().unwrap();
+    assert_eq!(loaded.account_ids, ["source", "other", "chatgpt_plan_legacy"]);
+    assert_eq!(loaded.paused_account_ids, ["other", "chatgpt_plan_legacy"]);
+    assert_eq!(active_service_account_ids(&loaded, loaded.account_ids.clone()), ["source"]);
+    assert_eq!(
+        service_member_snapshot(&loaded).iter().map(|member| member.mode.as_str()).collect::<Vec<_>>(),
+        ["codex", "codex"],
+    );
+    assert_eq!(loaded.official_account_source_ids["chatgpt_plan_legacy"], "source");
+    assert!(loaded.official_account_bindings.is_empty());
+    assert_eq!(loaded.chatgpt_plan_service_revision, 6);
+    assert_eq!(
+        loaded.image_generation_account_policies["source"],
+        CodexLocalAccessImageGenerationPolicy::Enabled,
+    );
+    let converted = std::fs::read_to_string(&path).unwrap();
+    let document: Value = serde_json::from_str(&converted).unwrap();
+    assert_eq!(document["futureField"], persisted["futureField"]);
+    assert_eq!(document["apiKey"], persisted["apiKey"]);
+    assert_eq!(document["apiKeys"], persisted["apiKeys"]);
+    load_collection_for_runtime_from_path(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), converted);
 }
 
 fn save_collection_to_disk(collection: &CodexLocalAccessCollection) -> Result<(), String> {
@@ -229,7 +324,6 @@ fn save_collection_to_path(
                             .map(str::to_owned),
                     )
                     .unwrap_or(None);
-                    next.continuous_overload_retry = current.get("continuousOverloadRetry").and_then(Value::as_bool).unwrap_or(false);
                     next.request_payload_logging = current
                         .get("requestPayloadLogging")
                         .and_then(Value::as_bool)
@@ -250,22 +344,40 @@ fn save_collection_to_path(
                         .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?
                         .unwrap_or_default();
                     prune_account_quota_floors(&mut next);
+                    next.account_speeds = current.get("accountSpeeds").cloned()
+                        .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?
+                        .unwrap_or_default();
+                    prune_account_speeds(&mut next);
+                    next.account_concurrency_limits = current.get("accountConcurrencyLimits").cloned()
+                        .map(serde_json::from_value).transpose().map_err(|error| error.to_string())?
+                        .unwrap_or_default();
+                    prune_account_concurrency_limits(&mut next);
                     if let Some(updated_at) = current.get("updatedAt").and_then(Value::as_i64) {
                         next.updated_at = next.updated_at.max(updated_at);
                     }
-                    if let Some(keys) = current.get("apiKeys").and_then(Value::as_array) {
-                        for key in &mut next.api_keys {
-                            if let Some(previous) = keys.iter().find(|value| value["id"] == key.id) {
-                                let previous: CodexLocalAccessApiKey = serde_json::from_value(previous.clone())
-                                    .map_err(|error| format!("Cannot preserve API key accounting: {error}"))?;
-                                key.token_used = key.token_used.max(previous.token_used);
-                                merge_key_budget_usage(&mut key.budget_usage, &previous.budget_usage);
-                                if previous.updated_at > key.updated_at { key.budget = previous.budget; }
-                            }
+                    let previous_revoked = current.get("workbuddyDelegateRevokedKeyIds").cloned()
+                        .map(serde_json::from_value::<Vec<String>>).transpose()
+                        .map_err(|error| format!("Cannot preserve WorkBuddy grant revocations: {error}"))?
+                        .unwrap_or_default();
+                    let previous_keys = current.get("apiKeys").and_then(Value::as_array)
+                        .map(|keys| keys.iter().map(|value| serde_json::from_value::<CodexLocalAccessApiKey>(value.clone())
+                            .map_err(|error| format!("Cannot preserve API key accounting: {error}"))).collect::<Result<Vec<_>, _>>())
+                        .transpose()?.unwrap_or_default();
+                    for key in &mut next.api_keys {
+                        if let Some(previous) = previous_keys.iter().find(|value| value.id == key.id) {
+                            key.token_used = key.token_used.max(previous.token_used);
+                            merge_key_budget_usage(&mut key.budget_usage, &previous.budget_usage);
+                            if previous.updated_at > key.updated_at { key.budget = previous.budget.clone(); }
                         }
                     }
+                    merge_workbuddy_delegate_revocations(&mut next, &previous_keys, &previous_revoked);
                 }
                 Err(error) => {
+                    if next.api_keys.iter().any(|key| key.workbuddy_delegate.is_some())
+                        || !next.workbuddy_delegate_revoked_key_ids.is_empty()
+                    {
+                        return Err("WORKBUDDY_DELEGATE_REVOCATION_STORAGE_UNREADABLE".into());
+                    }
                     // Keep the existing recovery path for damaged files. With no readable
                     // choice, use the last published setting (off before initial loading).
                     next.request_payload_logging =
@@ -1401,6 +1513,9 @@ fn local_access_ineligible_reason(account: &CodexAccount) -> Option<&'static str
     {
         return Some("pending_oauth");
     }
+    if is_hidden_chatgpt_plan_member(&account.id) {
+        return Some("reauth_required");
+    }
     // ChatGPT Web Session 仅支持查额，禁止加入 API 服务。
     if account.is_web_session_auth() {
         return Some("web_session_quota_only");
@@ -1660,6 +1775,57 @@ fn migrate_session_affinity_default_enabled(collection: &mut CodexLocalAccessCol
     true
 }
 
+fn migrate_availability_defaults(collection: &mut CodexLocalAccessCollection) -> bool {
+    if collection.availability_defaults_v1_migrated {
+        return false;
+    }
+
+    if collection.max_account_concurrency == 2 {
+        collection.max_account_concurrency = DEFAULT_MAX_ACCOUNT_CONCURRENCY;
+    }
+    if collection.max_retry_interval_ms == 3_000 {
+        collection.max_retry_interval_ms = DEFAULT_MAX_RETRY_INTERVAL_MS;
+    }
+    if collection.active_timeout_preset_id == BUILTIN_TIMEOUT_PRESET_LONG_WAIT_ID {
+        let defaults = CodexLocalAccessTimeouts::default();
+        let timeouts = &mut collection.timeouts;
+        if timeouts.sidecar_stream_open_timeout_ms == 60_000 {
+            timeouts.sidecar_stream_open_timeout_ms = defaults.sidecar_stream_open_timeout_ms;
+        }
+        if timeouts.sidecar_stream_idle_timeout_ms == 120_000 {
+            timeouts.sidecar_stream_idle_timeout_ms = defaults.sidecar_stream_idle_timeout_ms;
+        }
+        if timeouts.upstream_send_retry_attempts == 3 {
+            timeouts.upstream_send_retry_attempts = defaults.upstream_send_retry_attempts;
+        }
+        // Keep the old base when raising it would override a custom retry cap.
+        if timeouts.upstream_send_retry_max_delay_ms == 1_200 {
+            timeouts.upstream_send_retry_max_delay_ms = defaults.upstream_send_retry_max_delay_ms;
+        }
+        if timeouts.upstream_send_retry_base_delay_ms == 200
+            && timeouts.upstream_send_retry_max_delay_ms >= defaults.upstream_send_retry_base_delay_ms
+        {
+            timeouts.upstream_send_retry_base_delay_ms = defaults.upstream_send_retry_base_delay_ms;
+        }
+        if timeouts.single_account_status_retry_attempts == 2 {
+            timeouts.single_account_status_retry_attempts = defaults.single_account_status_retry_attempts;
+        }
+        if timeouts.single_account_status_retry_max_delay_ms == 1_500 {
+            timeouts.single_account_status_retry_max_delay_ms = defaults.single_account_status_retry_max_delay_ms;
+        }
+        if timeouts.single_account_status_retry_base_delay_ms == 300
+            && timeouts.single_account_status_retry_max_delay_ms >= defaults.single_account_status_retry_base_delay_ms
+        {
+            timeouts.single_account_status_retry_base_delay_ms = defaults.single_account_status_retry_base_delay_ms;
+        }
+        if timeouts.sidecar_streaming_bootstrap_retries == 1 {
+            timeouts.sidecar_streaming_bootstrap_retries = defaults.sidecar_streaming_bootstrap_retries;
+        }
+    }
+    collection.availability_defaults_v1_migrated = true;
+    true
+}
+
 fn sanitize_collection(
     collection: &mut CodexLocalAccessCollection,
 ) -> Result<(bool, HashSet<String>), String> {
@@ -1744,6 +1910,8 @@ fn sanitize_collection_structure(
     changed |= normalize_bound_oauth_quota_reserve(&mut collection.bound_oauth_quota_reserve, has_bound_oauth_account);
 
     changed |= prune_account_quota_floors(collection);
+    changed |= prune_account_speeds(collection);
+    changed |= prune_account_concurrency_limits(collection);
 
     let original_custom_routing_rules = std::mem::take(&mut collection.custom_routing_rules);
     let normalized_custom_routing_rules = normalize_custom_routing_rules(
@@ -1817,6 +1985,7 @@ fn sanitize_collection_structure(
         collection.max_retry_credentials = normalized_max_retry_credentials;
         changed = true;
     }
+    changed |= migrate_availability_defaults(collection);
     let normalized_max_retry_interval_ms = collection
         .max_retry_interval_ms
         .clamp(MAX_RETRY_INTERVAL_MIN_MS, MAX_RETRY_INTERVAL_MAX_MS);
@@ -2080,6 +2249,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
                 port: allocate_initial_local_port(CODEX_LOCAL_ACCESS_LOCALHOST_BIND_HOST)?,
                 api_key: generate_local_api_key(),
                 api_keys: Vec::new(),
+                workbuddy_delegate_revoked_key_ids: Vec::new(),
                 account_pools: Vec::new(),
                 account_pool_revision: 0,
                 access_scope: CodexLocalAccessScope::Localhost,
@@ -2108,6 +2278,8 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
                 custom_routing_rules: Vec::new(),
                 account_model_rules: Vec::new(),
                 account_quota_floors: HashMap::new(),
+                account_speeds: HashMap::new(),
+                account_concurrency_limits: HashMap::new(),
                 model_aliases: Vec::new(),
                 suppress_oauth_model_alias: false,
                 model_pricing_version: DEFAULT_MODEL_PRICING_VERSION,
@@ -2120,7 +2292,7 @@ async fn ensure_runtime_loaded_without_start_with_profile_restore(
                 responses_websockets_enabled: false,
                 max_retry_credentials: 0,
                 max_retry_interval_ms: DEFAULT_MAX_RETRY_INTERVAL_MS,
-                continuous_overload_retry: false,
+                availability_defaults_v1_migrated: true,
                 timeouts: CodexLocalAccessTimeouts::default(),
                 active_timeout_preset_id: "long_wait".to_string(),
                 timeout_presets: Vec::new(),

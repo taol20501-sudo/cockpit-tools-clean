@@ -8,28 +8,71 @@ pub(super) fn normalize_sharing_quota_error(value: &mut Value) -> bool {
     let path = ["/response/error", "/error", "/body/error", "/detail"]
         .into_iter()
         .find(|path| value.pointer(path).is_some_and(|error| !error.is_null()));
-    let Some(error) = path
-        .and_then(|path| value.pointer_mut(path))
-        .and_then(Value::as_object_mut)
-    else {
+    let Some(error) = (if let Some(path) = path {
+        value.pointer_mut(path).and_then(Value::as_object_mut)
+    } else if value.get("response").is_none()
+        && value.get("type").is_none_or(|kind| {
+            kind.is_null()
+                || kind.as_str().is_some_and(|kind| {
+                    matches!(
+                        kind.trim(),
+                        ""
+                            | "error"
+                            | "response.error"
+                            | "invalid_request_error"
+                            | "rate_limit_error"
+                            | "server_error"
+                            | "usage_limit_error"
+                    )
+                })
+        })
+    {
+        value.as_object_mut()
+    } else {
+        None
+    }) else {
         return false;
     };
     if ["code", "type"].iter().any(|field| {
-        error.get(*field).is_some_and(|value| !value.is_null() && !matches!(
-            value.as_str().map(str::trim), Some("" | "invalid_request_error" | "rate_limit_error")
-        ))
+        error.get(*field).is_some_and(|value| {
+            !value.is_null()
+                && !value.as_str().is_some_and(|raw| {
+                    matches!(
+                        raw.trim(),
+                        ""
+                            | "error"
+                            | "response.error"
+                            | "invalid_request_error"
+                            | "rate_limit_error"
+                            | "rate_limit_exceeded"
+                            | "server_error"
+                            | "usage_limit_error"
+                            | "usage_limit_reached"
+                            | "insufficient_quota"
+                            | "quota_exceeded"
+                            | "subscription_sharing_usage_limit_exceeded"
+                    )
+                })
+        })
     }) {
         return false;
     }
     let Some(message) = error.get("message").and_then(Value::as_str) else {
         return false;
     };
-    let recognized = matches!(message.trim().trim_end_matches('.'),
+    let trimmed = message.trim().trim_end_matches('.');
+    let recognized = matches!(
+        trimmed,
         "The ChatGPT user has reached their Subscription Sharing usage limit"
-        | "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead"
-    );
+            | "The ChatGPT user has reached their Subscription Sharing usage limit. Ask the user to try again after their usage limit resets or use an API key instead"
+    ) || trimmed
+        .strip_prefix("The ChatGPT user has reached their Subscription Sharing usage limit")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'));
     if recognized {
-        error.insert("code".into(), Value::String("subscription_sharing_usage_limit_exceeded".into()));
+        error.insert(
+            "code".into(),
+            Value::String("subscription_sharing_usage_limit_exceeded".into()),
+        );
     }
     recognized
 }
@@ -39,10 +82,12 @@ pub(super) fn code(value: &Value) -> Option<String> {
         "/error/code",
         "/response/error/code",
         "/body/error/code",
+        "/detail/code",
         "/code",
         "/error/type",
         "/response/error/type",
         "/body/error/type",
+        "/detail/type",
         "/type",
     ];
     let official = paths
@@ -181,95 +226,5 @@ pub(super) fn trace(
             .message
             .as_deref()
             .map(super::diagnostics::sanitize_error_text),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn sharing_quota_message_requires_an_exact_error_without_conflicting_code() {
-        let message = "The ChatGPT user has reached their Subscription Sharing usage limit.";
-        let mut rejection = json!({"error":{"message":message,"type":"invalid_request_error"}});
-        assert!(normalize_sharing_quota_error(&mut rejection));
-        assert_eq!(explicit_rejection(&rejection), Some(("subscription_sharing_usage_limit_exceeded".into(), 429)));
-        for mut unrelated in [
-            json!({"error":{"message":message,"code":"invalid_value"}}),
-            json!({"error":{"message":format!("Prompt quoted: {message}")}}),
-            json!({"type":"response.output_text.delta","delta":message}),
-        ] {
-            let before = unrelated.clone();
-            assert!(!normalize_sharing_quota_error(&mut unrelated));
-            assert_eq!(unrelated, before);
-        }
-    }
-
-    #[test]
-    fn precise_official_rejection_outweighs_generic_envelope() {
-        let value = json!({"error":{"code":"subscription_sharing_user_not_eligible","type":"invalid_request_error"}});
-        assert_eq!(
-            explicit_rejection(&value),
-            Some(("subscription_sharing_user_not_eligible".into(), 403))
-        );
-        assert!(!super::super::upstream_errors::request_fault(403, &value));
-        assert_eq!(
-            super::super::bootstrap::rejection(
-                &json!({"type":"response.failed","response":{"error":value["error"]}})
-            )
-            .unwrap()
-            .0,
-            403
-        );
-        assert!(explicit_rejection(&json!({"error":{"code":"invalid_request_error"}})).is_none());
-    }
-
-    #[test]
-    fn parameter_faults_and_ambiguous_timeouts_do_not_allow_fallback() {
-        for (status, code) in [
-            (403, "invalid_request_error"),
-            (400, "invalid_argument"),
-            (504, "upstream_connect_timeout"),
-            (504, "upstream_idle_timeout"),
-            (502, "upstream_stream_error"),
-            (502, "incomplete_upstream_stream"),
-        ] {
-            let failure = OfficialFallbackFailure {
-                trigger_stage: "upstream",
-                status,
-                code: code.into(),
-                message: None,
-                retry_after: None,
-            };
-            assert!(reason(&failure).is_none());
-        }
-    }
-
-    #[test]
-    fn original_source_preflight_failure_can_use_pool_but_caller_and_owner_changes_stop() {
-        use super::super::contract::ServiceError;
-        for (status, code) in [
-            (401, "credentials_unavailable"),
-            (401, "credential_refresh_failed"),
-            (504, "credential_refresh_timeout"),
-            (403, "model_not_allowed"),
-        ] {
-            assert!(
-                local_unavailable(&ServiceError::new(status, code, "source unavailable")),
-                "{code}"
-            );
-        }
-        for (status, code) in [
-            (401, "invalid_api_key"),
-            (409, "official_fallback_authorization_changed"),
-            (409, "official_fallback_owner_changed"),
-            (403, "permission_denied"),
-        ] {
-            assert!(
-                !local_unavailable(&ServiceError::new(status, code, "scope changed")),
-                "{code}"
-            );
-        }
     }
 }

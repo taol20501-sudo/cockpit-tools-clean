@@ -3,7 +3,9 @@ import { isOpenAIOfficialUsageUrl, OPENAI_OFFICIAL_USAGE_BASE_URL } from "../uti
 import { createPortal } from "react-dom";
 import { useEffect, useRef, useState } from "react";
 import { RefreshCw, Download, X, Globe, KeyRound, Database, Copy, Check, RotateCw, CircleAlert, Info, Star, Eye, EyeOff, FileUp, FileText, ExternalLink, FolderPlus, Monitor, Terminal, ShieldCheck, Search } from "lucide-react";
+import { AuthorizationBrowserButton } from "../components/authorization/AuthorizationBrowserButton";
 import { ModalErrorMessage } from "../components/ModalErrorMessage";
+import { AuthorizationLinkField } from "../components/AuthorizationLinkField";
 import { scrollElementIntoView } from "../utils/reducedMotion";
 import { MfaQuickCodeSelect } from "../components/MfaQuickCodeSelect";
 import { SingleSelectDropdown } from "../components/SingleSelectDropdown";
@@ -54,7 +56,7 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
     handleImportFromLocal,
     handleCancelCodexTempLogin,
     handleOpenCodexSecuritySettings,
-    handleOpenDeviceAuthUrl,
+    handleOpenAuthorizationBrowser,
     handleOpenOauthIncognitoWindow,
     handleOpenOauthUrl,
     handleOauthProxyToggle,
@@ -93,6 +95,7 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
     oauthCallbackSubmitting,
     oauthCompletingRef,
     oauthLoginIdRef,
+    oauthSelectedBrowser,
     oauthMethod,
     oauthProxyEnabled,
     oauthProxyInput,
@@ -155,6 +158,44 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
   const oauthCallbackInputRef = useRef<HTMLInputElement>(null);
   const addDialogRef = useRef<HTMLDivElement>(null);
   const instancePickerDialogRef = useRef<HTMLDivElement>(null);
+  const browserModeDialogRef = useRef<HTMLDivElement>(null);
+  const [browserModeDialog, setBrowserModeDialog] = useState<{
+    target: "oauth" | "device";
+    opening?: "normal" | "incognito";
+    error?: string;
+  } | null>(null);
+  const browserLoginModeTarget = browserModeDialog?.target;
+  const openAuthorizationBrowser = async (opening: "normal" | "incognito") => {
+    if (!browserModeDialog || browserModeDialog.opening) return;
+    const attempt = { target: browserModeDialog.target, opening };
+    setBrowserModeDialog(attempt);
+    try {
+      await handleOpenAuthorizationBrowser(attempt.target, opening === "incognito", oauthSelectedBrowser.browser?.id);
+      setBrowserModeDialog((current) => current === attempt ? null : current);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t("common.shared.authorizationBrowser.launchFailed");
+      setBrowserModeDialog((current) => current === attempt ? { target: attempt.target, error: message } : current);
+    }
+  };
+  useEffect(() => {
+    if (
+      !showAddModal ||
+      addTab !== "oauth" ||
+      oauthProxyEnabled ||
+      (browserLoginModeTarget === "oauth" && (!oauthUrl || isOauthTimeoutState)) ||
+      (browserLoginModeTarget === "device" && !deviceAuthInfo?.verificationUrl)
+    ) {
+      setBrowserModeDialog(null);
+    }
+  }, [
+    showAddModal,
+    addTab,
+    oauthProxyEnabled,
+    browserLoginModeTarget,
+    oauthUrl,
+    isOauthTimeoutState,
+    deviceAuthInfo?.verificationUrl,
+  ]);
   useEffect(() => {
     if (!showAddModal || addStatus !== "error" || !addMessage) return;
     const frame = window.requestAnimationFrame(() => {
@@ -174,6 +215,11 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
   useEscCloseTopmost(
     Boolean(localImportInstances),
     handleCloseLocalImportInstancePicker, instancePickerDialogRef,
+  );
+  useEscCloseTopmost(
+    Boolean(browserLoginModeTarget),
+    () => setBrowserModeDialog(null),
+    browserModeDialogRef,
   );
   useModalScrollLock(Boolean(showAddModal));
   // 官方登录进行中时，ESC 先取消登录再关闭弹框，避免留下无人接管的临时 profile。
@@ -658,13 +704,17 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
                                 {t("common.shared.oauth.waiting", "等待授权")}
                               </span>
                             </div>
+                            <AuthorizationLinkField
+                              key={deviceAuthInfo.loginId}
+                              url={deviceAuthInfo.verificationUrl}
+                            />
                             <label>
                               {t(
                                 "common.shared.oauth.deviceCode",
                                 "设备验证码",
                               )}
                             </label>
-                            <div className="oauth-url-box">
+                            <div className="oauth-url-box codex-device-user-code">
                               <input
                                 type="text"
                                 value={deviceAuthInfo.userCode}
@@ -694,7 +744,7 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
                             <button
                               type="button"
                               className="btn btn-primary btn-full"
-                              onClick={() => void handleOpenDeviceAuthUrl()}
+                              onClick={() => setBrowserModeDialog({ target: "device" })}
                             >
                               <ExternalLink size={16} />
                               {t(
@@ -772,31 +822,30 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
                                   </button>
                                 </div>
                               </div>}
-                              <button
-                                className="btn btn-primary btn-full"
-                                onClick={
-                                  isOauthTimeoutState
-                                    ? handleRetryOauthAfterTimeout
-                                    : handleOpenOauthUrl
-                                }
-                              >
-                                {isOauthTimeoutState ? (
-                                  <RefreshCw size={16} />
-                                ) : (
-                                  <Globe size={16} />
-                                )}
-                                {isOauthTimeoutState
-                                  ? t(
-                                      "codex.oauth.timeoutRetry",
-                                      "刷新授权链接",
-                                    )
-                                  : oauthProxyEnabled
-                                    ? t("codex.oauthProxy.openWindow")
-                                    : t(
-                                      "common.shared.oauth.openBrowser",
-                                      "Open in Browser",
-                                    )}
-                              </button>
+                              {isOauthTimeoutState || oauthProxyEnabled ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-full"
+                                  onClick={isOauthTimeoutState ? handleRetryOauthAfterTimeout : handleOpenOauthUrl}
+                                >
+                                  {isOauthTimeoutState ? <RefreshCw size={16} /> : <Globe size={16} />}
+                                  {isOauthTimeoutState
+                                    ? t("codex.oauth.timeoutRetry", "刷新授权链接")
+                                    : t("codex.oauthProxy.openWindow")}
+                                </button>
+                              ) : (
+                                <AuthorizationBrowserButton
+                                  label={t("common.shared.oauth.openBrowser")}
+                                  busy={addStatus === "loading" || oauthSelectedBrowser.opening}
+                                  browser={oauthSelectedBrowser.browser}
+                                  remember={oauthSelectedBrowser.remember}
+                                  onSelect={oauthSelectedBrowser.select}
+                                  onRemember={oauthSelectedBrowser.setRemember}
+                                  onOpenAuthorization={() => void oauthSelectedBrowser.open(oauthSelectedBrowser.browser?.id ?? null)}
+                                />
+                              )}
+                              {oauthSelectedBrowser.error && !oauthProxyEnabled &&
+                                <p className="authorization-browser-error" role="alert">{oauthSelectedBrowser.error}</p>}
                               {!isOauthTimeoutState && isMacOS && !oauthProxyEnabled && (
                                 <button
                                   type="button"
@@ -810,6 +859,23 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
                                     "common.shared.oauth.incognitoWindow",
                                     "无痕窗口",
                                   )}
+                                </button>
+                              )}
+                              {!isOauthTimeoutState && !isMacOS && !oauthProxyEnabled && (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-full"
+                                  onClick={() => {
+                                    void handleOpenAuthorizationBrowser("oauth", true).catch((error: unknown) => {
+                                      setBrowserModeDialog({
+                                        target: "oauth",
+                                        error: error instanceof Error ? error.message : t("common.shared.authorizationBrowser.launchFailed"),
+                                      });
+                                    });
+                                  }}
+                                >
+                                  <ShieldCheck size={16} />
+                                  {t("common.shared.oauth.incognitoWindow")}
                                 </button>
                               )}
                               <div className="oauth-link">
@@ -1692,6 +1758,73 @@ export function CodexAddAccountDialog(props: CodexAccountsViewProps) {
                         disabled={localImportBusy}
                       >
                         {t("common.cancel", "取消")}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+              {browserModeDialog ? (
+                <div className="modal-overlay codex-browser-login-mode-overlay">
+                  <div
+                    className="modal codex-browser-login-mode-modal"
+                    ref={browserModeDialogRef}
+                    role="dialog"
+                    aria-modal="true"
+                    aria-labelledby="codex-browser-login-mode-title"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="modal-header">
+                      <h2 id="codex-browser-login-mode-title">
+                        {t("codex.oauth.browserMode.title", "选择浏览器登录模式")}
+                      </h2>
+                      <button
+                        className="modal-close"
+                        type="button"
+                        onClick={() => setBrowserModeDialog(null)}
+                        aria-label={t("common.close", "关闭")}
+                      >
+                        <X />
+                      </button>
+                    </div>
+                    <div className="modal-body">
+                      <p className="codex-browser-login-mode-warning">
+                        {t(
+                          "codex.oauth.browserMode.warning",
+                          "非无痕模式登录会导致之前登录的账号被 OpenAI 退出，建议采用无痕模式。",
+                        )}
+                      </p>
+                      <ModalErrorMessage
+                        className="codex-browser-login-mode-error"
+                        message={browserModeDialog.error ?? oauthSelectedBrowser.error}
+                        position="bottom"
+                      />
+                    </div>
+                    <div className="modal-footer codex-browser-login-mode-actions" aria-busy={Boolean(browserModeDialog.opening)}>
+                      <AuthorizationBrowserButton
+                        label={t("codex.oauth.browserMode.normal")}
+                        variant="danger"
+                        busy={browserModeDialog.opening === "normal"}
+                        disabled={browserModeDialog.opening === "incognito"}
+                        browser={oauthSelectedBrowser.browser}
+                        remember={oauthSelectedBrowser.remember}
+                        onSelect={(browser) => {
+                          oauthSelectedBrowser.select(browser);
+                          setBrowserModeDialog(current => current && { ...current, error: undefined });
+                        }}
+                        onRemember={oauthSelectedBrowser.setRemember}
+                        onOpenAuthorization={() => void openAuthorizationBrowser("normal")}
+                      />
+                      <button
+                        type="button"
+                        className="btn btn-primary"
+                        autoFocus
+                        disabled={Boolean(browserModeDialog.opening)}
+                        onClick={() => void openAuthorizationBrowser("incognito")}
+                      >
+                        {browserModeDialog.opening === "incognito"
+                          ? <RefreshCw size={16} className="loading-spinner" />
+                          : <ShieldCheck size={16} />}
+                        {t("codex.oauth.browserMode.incognito", "无痕模式")}
                       </button>
                     </div>
                   </div>

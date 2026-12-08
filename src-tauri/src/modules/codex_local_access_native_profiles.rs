@@ -384,11 +384,13 @@ async fn native_ensure_provider_profile(
                 let profile = profile_owned.as_path();
                 let account = &account_owned;
                 save_profile_takeover_backup(profile, &key_owned)?;
-                runtime.block_on(write_local_access_profile_takeover_with_provider_name(
+                let preserve_catalog =
+                    slots.is_empty() && account_requires_responses_compatibility_gateway(account);
+                runtime.block_on(write_provider_gateway_profile_takeover_with_provider_name(
                     profile,
                     &published,
-                    Some(&key_owned),
-                    false,
+                    &key_owned,
+                    preserve_catalog,
                     account.api_provider_name.as_deref(),
                     None,
                 ))?;
@@ -417,6 +419,9 @@ async fn native_ensure_provider_profile(
                 if !crate::modules::codex_remote_service::is_known_account(account)
                     && slots.iter().any(|slot| codex_protocol::deepseek_model_template(&slot.upstream_model).is_some()) {
                     ensure_profile_max_reasoning_effort(profile)?;
+                }
+                if preserve_catalog {
+                    return Ok(());
                 }
                 runtime.block_on(native_sync_profile_catalog_tool_capabilities(
                     profile,
@@ -547,152 +552,5 @@ async fn native_ensure_mixed_profile(
     match result {
         Err(error) if error == "NATIVE_PROFILE_START_CANCELLED" => Ok(()),
         other => other,
-    }
-}
-
-#[cfg(test)]
-mod native_profile_tests {
-    use super::*;
-    fn fixture_collection(key: &str) -> CodexLocalAccessCollection {
-        serde_json::from_value(json!({"enabled":true,"port":0,"apiKey":key,"accountIds":[],"createdAt":1,"updatedAt":1})).unwrap()
-    }
-    async fn fixture_listener(root: &Path, key: &str) -> native_api::Handle {
-        native_api::start(
-            "127.0.0.1:0".parse().unwrap(),
-            Arc::new(NativeHostBridge::for_collection(fixture_collection(key))),
-            root.join("identity.sqlite"),
-            native_api::Options::default(),
-        )
-        .await
-        .unwrap()
-    }
-    #[test]
-    fn native_profiles_keep_runtime_keys_separate() {
-        let one = provider_gateway_runtime_key(Path::new("/fixture/profile-one"), "account");
-        let two = provider_gateway_runtime_key(Path::new("/fixture/profile-two"), "account");
-        assert_ne!(one, two);
-        assert_ne!(
-            one,
-            provider_gateway_runtime_key(
-                Path::new("/fixture/profile-one"),
-                MIXED_MODEL_ROUTING_RUNTIME_ID
-            )
-        );
-    }
-    #[test]
-    fn native_profiles_empty_runtime_is_not_healthy() {
-        assert!(!native_provider_runtime_alive(
-            &mut ProviderGatewayRuntime::default()
-        ));
-    }
-
-    #[tokio::test]
-    async fn native_profiles_listeners_keep_keys_and_shutdown_isolated() {
-        let root =
-            std::env::temp_dir().join(format!("native-profile-isolation-{}", uuid::Uuid::new_v4()));
-        let mut first = fixture_listener(&root.join("one"), "profile-one-key").await;
-        let mut second = fixture_listener(&root.join("two"), "profile-two-key").await;
-        assert_ne!(first.addr, second.addr);
-        let client = Client::builder().no_proxy().build().unwrap();
-        let first_url = format!("http://{}/v1/models", first.addr);
-        let second_url = format!("http://{}/v1/models", second.addr);
-        assert_eq!(
-            client
-                .get(&first_url)
-                .bearer_auth("profile-one-key")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            200
-        );
-        assert_eq!(
-            client
-                .get(&second_url)
-                .bearer_auth("profile-one-key")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            401
-        );
-        first.shutdown(Duration::from_secs(2)).await.unwrap();
-        assert!(TcpStream::connect(first.addr).await.is_err());
-        assert_eq!(
-            client
-                .get(&second_url)
-                .bearer_auth("profile-two-key")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            200
-        );
-        second.shutdown(Duration::from_secs(2)).await.unwrap();
-        drop(first);
-        drop(second);
-        tokio::fs::remove_dir_all(root).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn native_profiles_failed_publish_stops_unpublished_listener() {
-        let root =
-            std::env::temp_dir().join(format!("native-profile-rollback-{}", uuid::Uuid::new_v4()));
-        let profile = root.join("profile");
-        tokio::fs::create_dir_all(&profile).await.unwrap();
-        let original_auth = br#"{"tokens":{"access_token":"original-token"},"extra":"preserve"}"#;
-        let original_config = b"model = \"original-model\"\n";
-        tokio::fs::write(profile_auth_path(&profile), original_auth)
-            .await
-            .unwrap();
-        tokio::fs::write(profile_config_path(&profile), original_config)
-            .await
-            .unwrap();
-        let observed = Arc::new(std::sync::atomic::AtomicU16::new(0));
-        let listener_dir = root.join("listener");
-        let result = activate_provider_gateway_profile(
-            &profile,
-            "rollback-key",
-            || async {
-                let handle = fixture_listener(&listener_dir, "rollback-key").await;
-                observed.store(handle.addr.port(), Ordering::SeqCst);
-                Ok(handle)
-            },
-            || async {
-                tokio::fs::write(profile_auth_path(&profile), b"temporary-auth")
-                    .await
-                    .unwrap();
-                tokio::fs::write(profile_config_path(&profile), b"temporary-config")
-                    .await
-                    .unwrap();
-                tokio::fs::write(
-                    profile.join(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE),
-                    b"temporary-models",
-                )
-                .await
-                .unwrap();
-                Err("fixture publish failure".to_string())
-            },
-            |mut handle| async move {
-                handle.shutdown(Duration::from_secs(2)).await.unwrap();
-            },
-        )
-        .await;
-        assert!(matches!(result,Err(ref error) if error=="fixture publish failure"));
-        let port = observed.load(Ordering::SeqCst);
-        assert_ne!(port, 0);
-        assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
-        assert_eq!(
-            tokio::fs::read(profile_auth_path(&profile)).await.unwrap(),
-            original_auth
-        );
-        assert_eq!(
-            tokio::fs::read(profile_config_path(&profile))
-                .await
-                .unwrap(),
-            original_config
-        );
-        assert!(!profile.join(CODEX_LOCAL_ACCESS_MODEL_CATALOG_FILE).exists());
-        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 }

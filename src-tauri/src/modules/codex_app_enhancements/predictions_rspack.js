@@ -7,11 +7,13 @@
   const chunks = { initial: 559161, composer: 563813, host: 24191, settings: 572868 };
   const currentChunks = { initial: 16389, composer: 39017, host: 182735, settings: 553834 };
   const desktop261111Chunks = { initial: 538993, composer: 899469, host: 907538, settings: 184348 };
+  const desktop261120Chunks = { initial: 173367, composer: 779071, host: 49792, settings: 25051 };
   const N = "[A-Za-z_$][\\w$]*";
   const esc = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-  function transform(source, kind, id = chunks[kind]) {
+  function transform(source, kind, id = chunks[kind], sameOrigin = false) {
     const original = source;
+    const serviceFor = sameOrigin ? "rspackServiceFor" : "serviceFor";
     const replace = (pattern, callback, expected = 1) => {
       let count = 0;
       source = source.replace(pattern, (...args) => { count++; return callback(...args); });
@@ -24,33 +26,35 @@
         replace(new RegExp(`(${N}\\(${N}\\.${N},"4290031608"\\))(&&\\(0,${N}\\.${N}\\)\\(${N},\\(0,${N}\\.${N}\\)\\(\\)\\.enabled\\)&&null!=${N}\\.appServices\\.cumberbatch)`, "g"),
           (_, gate, rest) => {
             const allow = `${P}?.runtime.allow()===true`;
-            if (id === chunks.initial) return `(${gate}||${allow})${rest}`;
+            if (!sameOrigin && id === chunks.initial) return `(${gate}||${allow})${rest}`;
             const at = rest.indexOf("&&null!=");
             return `(${gate}||${allow})${rest.slice(0, at)}&&(${rest.slice(at + 2)}||${allow})`;
           });
       } else if (kind === "composer") {
         // This dependency and component uniquely own the catch-up query.
-        const declaration = id === desktop261111Chunks.composer ? "\\)\\{let " : `=${N},`;
+        const declaration = sameOrigin ? `(?:\\)\\{let |=${N},)`
+          : [desktop261111Chunks.composer, desktop261120Chunks.composer].includes(id) ? "\\)\\{let " : `=${N},`;
         const pattern = new RegExp(`hostId:(${N}),pluginHostId:${N},roots:${N}\\}${declaration}(${N})=\\(0,${N}\\.${N}\\)\\(${N}\\.${N}\\),${N}=\\(0,${N}\\.${N}\\)\\(${N}\\.${N}\\),${N}=\\(0,${N}\\.${N}\\)\\(${N}\\.${N}\\),(${N})=(${N})\\.appServices\\.cumberbatch`, "g");
         const [match, duplicate] = source.matchAll(pattern);
         if (!match || duplicate || !source.includes('generationTrigger:"catch_up"')) throw Error("composer-contract");
         const [, host, scope, service, services] = match;
         replace(new RegExp(esc(`${service}=${services}.appServices.cumberbatch`), "g"),
-          () => `${service}=${P}.runtime.serviceFor(${scope},${host},${services}.appServices.cumberbatch)`);
+          () => `${service}=${P}.runtime.${serviceFor}(${scope},${host},${services}.appServices.cumberbatch)`);
       } else if (kind === "host") {
-        const modernHost = id === currentChunks.host || id === desktop261111Chunks.host;
+        const modernHost = sameOrigin && id !== chunks.host || [currentChunks.host, desktop261111Chunks.host, desktop261120Chunks.host].includes(id);
         const name = modernHost ? `(?: ${N})?` : ` ${N}`;
         const match = new RegExp(`async function${name}\\((${N}),${N},(${N}),${N}\\)\\{let (${N})=(${N})\\.appServices\\?\\.cumberbatch;`).exec(source);
         if (!match || !source.includes("Cumberbatch background prediction did not finish")) throw Error("host-contract");
         const [, scope, target, service, services] = match;
         replace(new RegExp(esc(`let ${service}=${services}.appServices?.cumberbatch;`), "g"),
-          () => `let ${service}=${P}.runtime.serviceFor(${scope},${target}.hostId,${services}.appServices?.cumberbatch);`);
+          () => `let ${service}=${P}.runtime.${serviceFor}(${scope},${target}.hostId,${services}.appServices?.cumberbatch);`);
         replace(new RegExp(`\\(0,${N}\\.${N}\\)\\(${esc(scope)},"4290031608"\\)`, "g"),
           gate => `(${gate}||${P}?.runtime.allow(${target}.hostId)===true)`, 2);
         // Dgwo exports the scope-bound RPC accessor; the native preference reader
         // and factory remain authoritative, including cancellation on disable.
         if (modernHost) {
-          replace(new RegExp(`Dgwo\\((${N}),(${N}),(${N})\\)\\{(?=[^}]{1,430}\\.d\\(\\2,\\{\\},\\{V:function\\()`, "g"),
+          const factory = "(?:Dgwo:\\(function|Dgwo)";
+          replace(new RegExp(`${factory}\\((${N}),(${N}),(${N})\\)\\{(?=[^}]{1,430}\\.d\\(\\2,\\{\\},\\{V:function\\()`, "g"),
             (signature, _module, exports, require) => signature
               + `${P}.runtime.register({managerForHost:(...args)=>${exports}.V(...args),nativeEnabled:scope=>${require}("RxZZ").CN(scope.get.bind(scope),${require}("eEqo").W().enabled)===true});`);
         } else {
@@ -62,7 +66,7 @@
         if (!match || !source.includes('"cumberbatch-availability"')) throw Error("settings-contract");
         const [, scope, gate, check, service, services] = match;
         replace(new RegExp(esc(`${gate}=(0,${check})("4290031608"),${service}=${services}.appServices.cumberbatch`), "g"),
-          () => `${gate}=((0,${check})("4290031608")||${P}?.runtime.allow()===true),${service}=${P}.runtime.serviceFor(${scope},"local",${services}.appServices.cumberbatch)`);
+          () => `${gate}=((0,${check})("4290031608")||${P}?.runtime.allow()===true),${service}=${P}.runtime.${serviceFor}(${scope},"local",${services}.appServices.cumberbatch)`);
       } else throw Error("unsupported-kind");
       return { ok: true, source };
     } catch (error) { return { ok: false, source: original, reason: error.message }; }
@@ -76,16 +80,24 @@
       .map(match => new URL(match[2], "app://-/index.html").href)
       .filter(url => /^app:\/\/-\/assets\/\d+\.[a-f0-9]+\.js$/.test(url));
     if (!entries.length) return null;
-    const hashes = new Map();
-    for (const source of entries.map(read)) {
-      for (const [, manifest] of source.matchAll(/\.u=\w+=>"assets\/async\/"\+\w+\+"\."\+\(\{([^}]+)\}/g)) {
-        for (const [, id, hash] of manifest.matchAll(/(?:^|,)(\d+):"([a-f0-9]+)"/g)) {
-          hashes.set(id, hashes.has(id) && hashes.get(id) !== hash ? null : hash);
+    // Discover the layout from HTML before reading any scripts. The preload
+    // can then honor the document policy without paying for the manifest.
+    let manifestHashes;
+    function getManifestHashes() {
+      if (manifestHashes) return manifestHashes;
+      const hashes = new Map();
+      for (const url of entries) {
+        for (const [, manifest] of read(url).matchAll(/\.u=\w+=>"assets\/async\/"\+\w+\+"\."\+\(\{([^}]+)\}/g)) {
+          for (const [, id, hash] of manifest.matchAll(/(?:^|,)(\d+):"([a-f0-9]+)"/g)) {
+            hashes.set(id, hashes.has(id) && hashes.get(id) !== hash ? null : hash);
+          }
         }
       }
+      manifestHashes = hashes;
+      return manifestHashes;
     }
     const urlFor = id => {
-      const hash = hashes.get(String(id));
+      const hash = getManifestHashes().get(String(id));
       if (!hash) throw Error("chunk-manifest-contract");
       return "app://-/assets/async/" + id + "." + hash + ".js";
     };
@@ -97,13 +109,13 @@
       return { url, source };
     };
     readChunk.urlFor = urlFor;
-    readChunk.has = id => Boolean(hashes.get(String(id)));
+    readChunk.has = id => Boolean(getManifestHashes().get(String(id)));
     readChunk.entryScripts = entries.map(url => url.split("/").at(-1));
     return readChunk;
   }
 
   function selectLayout(readChunk) {
-    return [desktop261111Chunks, currentChunks, chunks]
+    return [desktop261120Chunks, desktop261111Chunks, currentChunks, chunks]
       .find(layout => readChunk.has(layout.initial)) ?? chunks;
   }
 
@@ -120,6 +132,28 @@
       });
       return { ok: true, modules };
     } catch (error) { return { ok: false, reason: error.message }; }
+  }
+
+  function prepareSameOrigin(reader, assets) {
+    if (assets?.entryScripts.length !== reader.entryScripts.length ||
+        !assets.entryScripts.every((name, index) => name === reader.entryScripts[index]))
+      throw Error("prediction-assets-build-mismatch");
+    const kinds = ["initial", "composer", "host", "settings"];
+    const matches = new Map();
+    for (const name of assets.predictions) {
+      const id = name.split(".")[0];
+      if (!reader.has(id) || !reader.urlFor(id).endsWith("/" + name)) continue;
+      const { url, source } = reader(id);
+      for (const kind of kinds) {
+        const result = transform(source, kind, Number(id), true);
+        if (!result.ok) continue;
+        if (matches.has(kind)) throw Error("prediction-chunk-ambiguous");
+        matches.set(kind, { url, source: result.source });
+      }
+    }
+    if (matches.size !== kinds.length || new Set([...matches.values()].map(module => module.url)).size !== kinds.length)
+      throw Error("prediction-chunks-unavailable");
+    return kinds.map(kind => matches.get(kind));
   }
 
   function installModules(modules, onPageHide) {
@@ -143,8 +177,7 @@
       map.type = "importmap"; map.textContent = JSON.stringify({ imports });
       container = doc.createElement("html");
       doc.appendChild(container); container.appendChild(map);
-      // The document's CSP excludes blob scripts. Populate the module map
-      // before its meta tag is parsed, including chunks imported later.
+      // Warm the redirected chunks before the native app requests them.
       preloads.forEach(preload => container.appendChild(preload));
       // Lazy chunks must retain their URLs for the lifetime of this document.
       root.addEventListener("pagehide", () => {
@@ -160,7 +193,7 @@
     }
   }
 
-  const api = { transform, prepare, chunkReader, selectLayout, installModules };
+  const api = { transform, prepareSameOrigin, prepare, chunkReader, selectLayout, installModules };
   root.__cockpitPredictionRspack = api;
   if (typeof module === "object" && module.exports) module.exports = api;
 })();

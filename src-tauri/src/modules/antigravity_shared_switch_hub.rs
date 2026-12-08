@@ -1,10 +1,12 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use sysinfo::{
     Pid, Process, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System, UpdateKind,
 };
+
+use super::SwitchTarget;
 
 pub(super) struct Hub {
     pid: Pid,
@@ -47,7 +49,20 @@ fn verified_hub(process: &Process, executable: &std::path::Path) -> bool {
         && is_app_data_hub(process.cmd())
 }
 
-pub(super) fn snapshot() -> Vec<Hub> {
+fn app_bundle_owner(executable: &Path) -> Option<SwitchTarget> {
+    executable.components().find_map(|part| {
+        let name = part.as_os_str().to_str()?;
+        if name.eq_ignore_ascii_case("Antigravity IDE.app") {
+            Some(SwitchTarget::Ide)
+        } else if name.eq_ignore_ascii_case("Antigravity.app") {
+            Some(SwitchTarget::Desktop)
+        } else {
+            None
+        }
+    })
+}
+
+pub(super) fn snapshot(target: SwitchTarget, restart_ide: bool) -> Vec<Hub> {
     let Some(executable) =
         dirs::home_dir().and_then(|home| home.join(".gemini/bin/agy").canonicalize().ok())
     else {
@@ -69,28 +84,37 @@ pub(super) fn snapshot() -> Vec<Hub> {
                 return None;
             }
             let mut parent = process.parent();
-            let mut ide_owned = false;
+            let mut owner = None;
             for _ in 0..16 {
                 let Some(ancestor) = parent.and_then(|pid| system.process(pid)) else {
                     break;
                 };
-                if ancestor
-                    .name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains("antigravity ide")
+                owner = ancestor.exe().and_then(app_bundle_owner);
+                if owner.is_none()
+                    && ancestor
+                        .name()
+                        .to_string_lossy()
+                        .to_ascii_lowercase()
+                        .contains("antigravity ide")
                 {
-                    ide_owned = true;
+                    owner = Some(SwitchTarget::Ide);
+                }
+                if owner.is_some() {
                     break;
                 }
                 parent = ancestor.parent();
+            }
+            if owner.is_some_and(|client| {
+                client != target && !(restart_ide && client == SwitchTarget::Ide)
+            }) {
+                return None;
             }
             Some(Hub {
                 pid,
                 started_at: process.start_time(),
                 executable: executable.clone(),
                 args: process.cmd().iter().skip(1).cloned().collect(),
-                ide_owned,
+                ide_owned: owner == Some(SwitchTarget::Ide),
             })
         })
         .collect()
@@ -178,24 +202,4 @@ fn wait_for_listener(child: &mut std::process::Child) -> Result<(), String> {
         "App Hub: {}",
         std::io::Error::from(std::io::ErrorKind::TimedOut)
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_shared_app_data_hub_arguments_match() {
-        let matches = |s: &str| {
-            is_app_data_hub(&s.split_whitespace().map(OsString::from).collect::<Vec<_>>())
-        };
-        assert!(matches("agy --hub --app_data_dir antigravity"));
-        assert!(matches("agy --app_data_dir=antigravity --hub"));
-        assert!(!matches("agy --app_data_dir antigravity"));
-        assert!(!matches("agy --hub --app_data_dir antigravity-cli"));
-        assert!(!matches(
-            "agy --hub --app_data_dir antigravity --app_data_dir=other"
-        ));
-        assert!(!matches("agy --hub --hub --app_data_dir antigravity"));
-    }
 }

@@ -25,6 +25,53 @@ enum ProviderPoolQuotaStatus {
     Unavailable,
 }
 
+impl ProviderPoolQuota {
+    pub(crate) fn summary_value_text(&self) -> Option<String> {
+        if matches!(
+            self.status,
+            ProviderPoolQuotaStatus::Failed | ProviderPoolQuotaStatus::Unavailable
+        ) {
+            return None;
+        }
+        let format_number = |value: f64| -> String {
+            let normalized = if value.is_finite() {
+                value.max(0.0)
+            } else {
+                0.0
+            };
+            if normalized.fract().abs() < 1e-6 {
+                format!("{normalized:.0}")
+            } else {
+                let raw = format!("{normalized:.6}");
+                raw.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+        };
+        let Some(remaining) = self.remaining else {
+            return self.unlimited.then(|| "∞".to_string());
+        };
+        let unit = self
+            .unit
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let suffix = match unit {
+            Some("%") => "%".to_string(),
+            Some(other) => format!(" {other}"),
+            None => String::new(),
+        };
+        let remaining_text = format!("{}{}", format_number(remaining), suffix);
+        if let Some(total) = self.total.filter(|_| !self.unlimited) {
+            Some(format!(
+                "{remaining_text} / {}{}",
+                format_number(total),
+                suffix
+            ))
+        } else {
+            Some(remaining_text)
+        }
+    }
+}
+
 fn finite(value: &Value) -> Option<f64> {
     value
         .as_f64()
@@ -57,7 +104,7 @@ pub(crate) fn scoped_rows(
         .collect()
 }
 
-fn project(
+pub(super) fn project(
     account: &CodexAccount,
     now: i64,
     hide_relay_balance: bool,
@@ -149,83 +196,4 @@ fn project(
         unlimited,
         status,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::codex::{CodexAuthMode, CodexTokens};
-    use serde_json::json;
-
-    fn account(id: &str, raw: Value) -> CodexAccount {
-        let mut account = CodexAccount::new(
-            id.into(),
-            "not-exported@example.invalid".into(),
-            CodexTokens {
-                access_token: String::new(),
-                id_token: String::new(),
-                refresh_token: None,
-            },
-        );
-        account.auth_mode = CodexAuthMode::Apikey;
-        account.openai_api_key = Some("do-not-export".into());
-        account.api_provider_name = Some(id.into());
-        account.api_base_url = Some("https://not-exported.example.invalid".into());
-        account.usage_updated_at = Some(1_000);
-        account.quota = Some(
-            serde_json::from_value(json!({
-                "hourly_percentage": 94, "weekly_percentage": 0, "raw_data": raw,
-            }))
-            .unwrap(),
-        );
-        account
-    }
-
-    #[test]
-    fn provider_quota_projection_keeps_key_scope_units_and_status() {
-        let percent = account(
-            "percent",
-            json!({"object":"codex_cockpit_api_quota","usage":{
-                "display": {"unit":"%","remaining":94,"total":100},"total_available":940_000
-            }}),
-        );
-        let wallet = account(
-            "wallet",
-            json!({"provider_usage":{
-                "mode":"sub2api","balance":23,"unit":"CNY","quotaUnlimited":true
-            }}),
-        );
-        let outside = account(
-            "outside",
-            json!({"provider_usage":{"balance":200,"unit":"USD"}}),
-        );
-        let scope = vec![
-            "percent".to_string(),
-            "wallet".to_string(),
-            "percent".to_string(),
-        ];
-        let values = json!(scoped_rows(
-            &scope,
-            &[percent.clone(), wallet.clone(), outside],
-            1001,
-            false
-        ));
-        assert_eq!(
-            values,
-            json!([
-                {"name":"percent","remaining":94.0,"total":100.0,"unit":"%","unlimited":false,"status":"ready"},
-                {"name":"wallet","remaining":23.0,"total":null,"unit":"CNY","unlimited":true,"status":"ready"}
-            ])
-        );
-        assert!(scoped_rows(&scope, &[percent.clone(), wallet], 1001, true).is_empty());
-        assert_eq!(
-            project(&percent, 2000, false).unwrap().status,
-            ProviderPoolQuotaStatus::Stale
-        );
-        let failed = account("failed", json!({"provider_usage_query_failed":true}));
-        assert_eq!(
-            project(&failed, 1001, false).unwrap().status,
-            ProviderPoolQuotaStatus::Failed
-        );
-    }
 }

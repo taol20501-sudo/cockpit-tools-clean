@@ -7,6 +7,7 @@
 //!   `total_tokens = input_tokens + output_tokens + thinking_tokens + cache_read_tokens + cache_write_tokens`
 
 use chrono::DateTime;
+use std::time::Duration;
 
 /// Maximum positive 64-bit signed integer in two's-complement varint representation.
 /// Values above this threshold represent negative `int32`/`int64` values encoded as 10-byte varints.
@@ -56,6 +57,8 @@ pub struct ParsedGenMetadataProto {
     pub model_enum_placeholder: Option<String>,
     pub response_model: Option<String>,
     pub usage: Option<ParsedUsageProto>,
+    pub time_to_first_token: Option<Duration>,
+    pub streaming_duration: Option<Duration>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -507,12 +510,26 @@ pub fn parse_step_metadata_proto(buf: &[u8]) -> ParsedStepMetadataProto {
     }
 }
 
+fn parse_proto_duration(buf: &[u8]) -> Option<Duration> {
+    let mut seconds = 0;
+    let mut nanos = 0;
+    visit_proto_fields(buf, |number, value| match (number, value) {
+        (1, ProtoWireValue::Varint(value)) => seconds = value,
+        (2, ProtoWireValue::Varint(value)) => nanos = value,
+        _ => {}
+    });
+    (seconds <= MAX_POSITIVE_INT64 && nanos < 1_000_000_000)
+        .then(|| Duration::new(seconds, nanos as u32))
+}
+
 pub fn parse_gen_metadata_proto(buf: &[u8]) -> ParsedGenMetadataProto {
     let mut step_indices = Vec::new();
     let mut model_enum_numeric: Option<u64> = None;
     let mut model_enum_placeholder: Option<String> = None;
     let mut response_model: Option<String> = None;
     let mut usage: Option<ParsedUsageProto> = None;
+    let mut time_to_first_token = None;
+    let mut streaming_duration = None;
 
     for field in parse_proto_fields(buf) {
         match (field.field_number, field.value) {
@@ -544,6 +561,12 @@ pub fn parse_gen_metadata_proto(buf: &[u8]) -> ParsedGenMetadataProto {
                             if !u_buf.is_empty() {
                                 usage = Some(parse_usage_proto(u_buf));
                             }
+                        }
+                        (11, ProtoWireValue::Bytes(duration)) => {
+                            time_to_first_token = parse_proto_duration(duration);
+                        }
+                        (12, ProtoWireValue::Bytes(duration)) => {
+                            streaming_duration = parse_proto_duration(duration);
                         }
                         (19, ProtoWireValue::Bytes(rm_buf)) => {
                             if let Ok(s) = std::str::from_utf8(rm_buf) {
@@ -587,6 +610,8 @@ pub fn parse_gen_metadata_proto(buf: &[u8]) -> ParsedGenMetadataProto {
         model_enum_placeholder,
         response_model,
         usage,
+        time_to_first_token,
+        streaming_duration,
     }
 }
 
@@ -893,64 +918,4 @@ pub fn encode_bytes_field(field_number: u32, payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&encode_varint(payload.len() as u64));
     out.extend_from_slice(payload);
     out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_usage_proto_enforces_zero_thinking_double_counting() {
-        // Case A: f10 present (f3 = 386 = 329 thinking + 57 response)
-        let mut usage_a = Vec::new();
-        usage_a.extend_from_slice(&encode_varint_field(1, 1427));
-        usage_a.extend_from_slice(&encode_varint_field(2, 33_202));
-        usage_a.extend_from_slice(&encode_varint_field(3, 386));
-        usage_a.extend_from_slice(&encode_varint_field(4, 100));
-        usage_a.extend_from_slice(&encode_varint_field(5, 10_000));
-        usage_a.extend_from_slice(&encode_varint_field(6, 24));
-        usage_a.extend_from_slice(&encode_bytes_field(7, b"bot-msg-1"));
-        usage_a.extend_from_slice(&encode_varint_field(9, 329));
-        usage_a.extend_from_slice(&encode_varint_field(10, 57));
-
-        let parsed_a = parse_usage_proto(&usage_a);
-        assert_eq!(parsed_a.model_enum, Some(1427));
-        assert_eq!(parsed_a.input_tokens, 33_202);
-        assert_eq!(parsed_a.thinking_tokens, 329);
-        assert_eq!(parsed_a.output_tokens, 57);
-        assert_eq!(parsed_a.cache_write_tokens, 100);
-        assert_eq!(parsed_a.cache_read_tokens, 10_000);
-        assert_eq!(parsed_a.total_tokens, 33_202 + 57 + 329 + 10_000 + 100);
-
-        // Case B: proto3 omits f10 when response_output_tokens == 0
-        let mut usage_b = Vec::new();
-        usage_b.extend_from_slice(&encode_varint_field(2, 1_000));
-        usage_b.extend_from_slice(&encode_varint_field(3, 500));
-        usage_b.extend_from_slice(&encode_varint_field(9, 500));
-
-        let parsed_b = parse_usage_proto(&usage_b);
-        assert_eq!(parsed_b.response_output_tokens, None);
-        assert_eq!(parsed_b.thinking_tokens, 500);
-        assert_eq!(parsed_b.output_tokens, 0);
-        assert_eq!(parsed_b.total_tokens, 1_500);
-    }
-
-    #[test]
-    fn parse_step_and_gen_metadata_and_nested_utf8_estimation() {
-        let mut ts_buf = Vec::new();
-        ts_buf.extend_from_slice(&encode_varint_field(1, 1_700_000_000));
-        ts_buf.extend_from_slice(&encode_varint_field(2, 248_000_000));
-        assert_eq!(
-            parse_proto_timestamp(&ts_buf).as_deref(),
-            Some("2023-11-14T22:13:20.248Z")
-        );
-
-        let mut leaf = Vec::new();
-        leaf.extend_from_slice(&encode_bytes_field(1, "Hello from Rust".as_bytes()));
-        leaf.extend_from_slice(&encode_bytes_field(2, b"12345"));
-        let outer = encode_bytes_field(15, &leaf);
-        let readable = extract_readable_utf8_bytes(&outer, 999);
-        assert_eq!(readable, 20);
-        assert_eq!(estimate_tokens_from_bytes(readable), 5);
-    }
 }

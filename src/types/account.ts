@@ -12,6 +12,7 @@ export interface Account {
     token: TokenData;
     quota?: QuotaData;
     quota_error?: QuotaErrorInfo;
+    agy_quota_check?: AgyQuotaCheck;
     disabled?: boolean;
     disabled_reason?: string;
     disabled_at?: number;
@@ -41,17 +42,47 @@ export interface TokenData {
     session_id?: string;
 }
 
+export interface QuotaSummaryWindow {
+    id: string;
+    period: string;
+    percentage: number;
+    reset_time?: string;
+    summary_exhausted?: boolean;
+}
+
+export interface QuotaSummaryGroup {
+    id: string;
+    name: string;
+    models?: string[];
+    windows: QuotaSummaryWindow[];
+}
+
 export interface QuotaData {
     models: ModelQuota[];
     last_updated: number;
+    queried_with_agy?: boolean;
+    quota_data_stale?: boolean;
     quota_summary_stale?: boolean;
     quota_summary_updated_at?: number;
+    quota_summary_groups?: QuotaSummaryGroup[];
     is_forbidden?: boolean;
     subscription_tier?: string;
     credits?: CreditInfo[];
     tier_id?: string;
     is_gcp_tos?: boolean;
     project_id?: string;
+}
+
+export interface AgyQuotaCheck {
+    started_at: number;
+    error?: AgyQuotaError;
+    fallback_succeeded: boolean;
+}
+
+interface AgyQuotaError {
+    reason: string;
+    detail?: string;
+    exit_code?: number;
 }
 
 export interface CreditInfo {

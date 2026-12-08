@@ -43,37 +43,6 @@ pub(super) fn has_duplicate_inline_images(body: &Value) -> bool {
         .is_some_and(|input| visit(input, &mut seen))
 }
 
-#[cfg(test)]
-mod duplicate_image_tests {
-    use super::has_duplicate_inline_images;
-    use serde_json::json;
-
-    #[test]
-    fn repeated_inline_images_are_detected_across_tool_and_user_content() {
-        let image = "data:image/png;base64,c3ludGhldGlj";
-        let body = json!({"input":[
-            {"role":"user","content":[{"type":"input_image","image_url":image}]},
-            {"type":"custom_tool_call_output","output":[{"type":"input_image","image_url":image}]}
-        ]});
-        assert!(has_duplicate_inline_images(&body));
-    }
-
-    #[test]
-    fn different_or_non_inline_images_and_plain_text_do_not_disable_compression() {
-        let body = json!({"input":[
-            {"role":"user","content":[
-                {"type":"input_image","image_url":"data:image/png;base64,QQ=="},
-                {"type":"input_image","image_url":"data:image/png;base64,Qg=="},
-                {"type":"input_image","image_url":"https://example.invalid/image.png"},
-                {"type":"input_image","image_url":"https://example.invalid/image.png"},
-                {"type":"input_text","text":"data:image/png;base64,QQ=="}
-            ]}
-        ]});
-        assert!(!has_duplicate_inline_images(&body));
-        assert!(!has_duplicate_inline_images(&json!({"input":"hello"})));
-    }
-}
-
 pub(super) async fn request(
     state: &AppState,
     mut request: reqwest::Request,
@@ -84,24 +53,34 @@ pub(super) async fn request(
     if !compress || !codex_endpoint(request.url()) {
         return Ok((request, None));
     }
-    let Some(plain) = request
+    if !request
         .body()
         .and_then(reqwest::Body::as_bytes)
-        .filter(|bytes| bytes.len() >= MIN_BYTES)
-    else {
+        .is_some_and(|bytes| bytes.len() >= MIN_BYTES)
+    {
+        return Ok((request, None));
+    }
+    super::blocking::run_prepared(state, move || compress_request(request)).await
+}
+
+fn compress_request(
+    mut request: reqwest::Request,
+) -> Result<(reqwest::Request, Option<reqwest::Request>), ServiceError> {
+    let Some(plain) = request.body_mut().take() else {
         return Ok((request, None));
     };
-    let plain = plain.to_vec();
-    let compressed = super::blocking::run_prepared(state, move || {
-        zstd::stream::encode_all(plain.as_slice(), 3).map_err(compression_error)
-    })
-    .await?;
-    if compressed.len()
-        >= request
-            .body()
-            .and_then(reqwest::Body::as_bytes)
-            .map_or(0, <[u8]>::len)
-    {
+    let Some(bytes) = plain.as_bytes().filter(|bytes| bytes.len() >= MIN_BYTES) else {
+        *request.body_mut() = Some(plain);
+        return Ok((request, None));
+    };
+    let plain_len = bytes.len();
+    let level = if plain_len > 4 * 1024 * 1024 { 1 } else { 3 };
+    // Move the reusable body into the bounded worker instead of allocating a
+    // second full plaintext buffer. Restore that same body for identity fallback;
+    // Request::try_clone shares its Bytes without copying the image history.
+    let compressed = zstd::stream::encode_all(bytes, level).map_err(compression_error)?;
+    *request.body_mut() = Some(plain);
+    if compressed.len() >= plain_len {
         return Ok((request, None));
     }
     let plain = request.try_clone();

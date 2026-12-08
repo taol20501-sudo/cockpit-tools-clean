@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 mod acp;
 use acp::{looks_rate_limited, parse_acp_post_error, read_acp_reply};
 
-const WORKBUDDY_WEB_ENDPOINT: &str = "https://www.workbuddy.cn";
+pub(crate) const WORKBUDDY_WEB_ENDPOINT: &str = "https://www.workbuddy.cn";
 /// CodeBuddy CN 与 WorkBuddy 同构（额度共享），仅应用面域名不同。
 const CODEBUDDY_CN_WEB_ENDPOINT: &str = "https://www.codebuddy.cn";
 
@@ -206,6 +206,7 @@ async fn probe_with_client(
                         &token,
                         &session,
                         model,
+                        "Reply with OK.",
                         account.enterprise_id,
                         45,
                     )
@@ -307,8 +308,112 @@ fn truncate_chars(value: &str, max: usize) -> String {
     out
 }
 
+pub(crate) async fn read_conversation_reply(
+    client: &reqwest::Client,
+    api_url: &str,
+    session_token: &str,
+    session_id: &str,
+    model: &str,
+    prompt: &str,
+    enterprise_id: Option<&str>,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let outcome = acp::read_acp_reply(
+        client,
+        api_url,
+        session_token,
+        session_id,
+        model,
+        prompt,
+        enterprise_id,
+        timeout_secs,
+    )
+    .await;
+    if let Some(error) = outcome.error {
+        return Err(error);
+    }
+    if outcome.has_prompt_result() || !outcome.text.trim().is_empty() {
+        return Ok(outcome.text);
+    }
+    Err("WORKBUDDY_PROBE_NO_REPLY".to_string())
+}
+
+
+pub(crate) async fn create_conversation(
+    client: &reqwest::Client,
+    base: &str,
+    account: &ProbeAccount<'_>,
+    model: &str,
+    prompt: &str,
+) -> Result<String, String> {
+    let headers = billing_headers(
+        account.access_token,
+        account.uid,
+        account.enterprise_id,
+        account.domain,
+        "en",
+    )?;
+    let response = client
+        .post(format!("{base}/console/as/conversations/"))
+        .headers(headers)
+        .timeout(std::time::Duration::from_secs(15))
+        .json(&json!({"prompt": prompt, "model": model, "plugins": []}))
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    let body = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
+    if status.as_u16() == 429 {
+        return Err("WORKBUDDY_PROBE_RATE_LIMITED".to_string());
+    }
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    body.pointer("/data/id")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "WORKBUDDY_PROBE_INVALID_RESPONSE".to_string())
+}
+
+/// Delete a temporary WorkBuddy conversation. Errors are returned already redacted.
+pub(crate) async fn delete_conversation(
+    client: &reqwest::Client,
+    base: &str,
+    account: &ProbeAccount<'_>,
+    conversation_id: &str,
+) -> Result<(), String> {
+    let headers = billing_headers(
+        account.access_token,
+        account.uid,
+        account.enterprise_id,
+        account.domain,
+        "en",
+    )?;
+    let response = client
+        .post(format!(
+            "{base}/console/as/conversations/{}/delete",
+            urlencoding::encode(conversation_id)
+        ))
+        .headers(headers)
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&json!({"id": conversation_id}))
+        .send()
+        .await
+        .map_err(|error| error.without_url().to_string())?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP {}", response.status().as_u16()));
+    }
+    Ok(())
+}
+
 /// 取会话的沙箱地址与会话 token（对齐客户端 getSandboxInfo）。
-async fn fetch_conversation_session(
+pub(crate) async fn fetch_conversation_session(
     client: &reqwest::Client,
     base: &str,
     conversation_id: &str,
@@ -413,16 +518,23 @@ async fn fetch_cloud_models_for(
     base: &str,
     account: &ProbeAccount<'_>,
 ) -> Result<Vec<WorkbuddyCloudModel>, String> {
-    let scope = account
+    fetch_cloud_models_with_client(&build_client()?, base, account).await
+}
+
+async fn fetch_cloud_models_with_client(
+    client: &reqwest::Client,
+    base: &str,
+    account: &ProbeAccount<'_>,
+) -> Result<Vec<WorkbuddyCloudModel>, String> {
+    let enterprise_id = account
         .enterprise_id
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("personal")
-        .to_string();
-    let client = build_client()?;
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let scope = enterprise_id.unwrap_or("personal");
     let headers = billing_headers(
         account.access_token,
         account.uid,
-        account.enterprise_id,
+        enterprise_id,
         account.domain,
         "zh",
     )?;
@@ -430,7 +542,7 @@ async fn fetch_cloud_models_for(
     let response = client
         .get(format!(
             "{base}/console/enterprises/{}/models",
-            urlencoding::encode(&scope)
+            urlencoding::encode(scope)
         ))
         .headers(headers)
         .timeout(std::time::Duration::from_secs(15))
@@ -443,27 +555,47 @@ async fn fetch_cloud_models_for(
         .json()
         .await
         .map_err(|error| error.without_url().to_string())?;
+    parse_cloud_models(&parsed)
+}
+
+fn parse_cloud_models(parsed: &Value) -> Result<Vec<WorkbuddyCloudModel>, String> {
     if let Some(error) = parse_acp_post_error(&parsed.to_string()) {
         return Err(error);
     }
-    let payload = parsed
-        .get("data")
-        .filter(|data| data.is_object())
-        .unwrap_or(&parsed);
+    let payload = match parsed.get("data") {
+        Some(data) if data.is_object() => data,
+        Some(_) => return Err("WORKBUDDY_PROBE_INVALID_RESPONSE".into()),
+        None => parsed,
+    };
+    if let Some(error) = parse_acp_post_error(&payload.to_string()) {
+        return Err(error);
+    }
     let models = payload
         .get("models")
         .and_then(Value::as_array)
         .ok_or("WORKBUDDY_PROBE_INVALID_RESPONSE")?;
     let mut out: Vec<WorkbuddyCloudModel> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut default_index = None;
     for entry in models {
         let id = entry
             .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
+            .trim()
             .to_string();
         if id.is_empty() || !seen.insert(id.clone()) {
             continue;
+        }
+        // Keep the first occurrence of an ID and only the first declared default.
+        // Promoting that default below must not reorder any other model.
+        let is_default = default_index.is_none()
+            && entry
+                .get("isDefault")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        if is_default {
+            default_index = Some(out.len());
         }
         out.push(WorkbuddyCloudModel {
             id,
@@ -484,15 +616,19 @@ async fn fetch_cloud_models_for(
                 .get("supportsImages")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false),
-            is_default: entry
-                .get("isDefault")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false),
+            is_default,
         });
+    }
+    if out.is_empty() {
+        return Err("WORKBUDDY_PROBE_INVALID_RESPONSE".into());
+    }
+    if let Some(index) = default_index {
+        let default = out.remove(index);
+        out.insert(0, default);
     }
     Ok(out)
 }
 
 #[cfg(test)]
 #[path = "workbuddy_model_probe_tests.rs"]
-mod tests;
+mod workbuddy_model_probe_tests;

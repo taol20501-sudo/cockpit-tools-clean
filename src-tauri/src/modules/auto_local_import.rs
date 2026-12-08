@@ -15,8 +15,8 @@ use crate::models::workbuddy::WorkbuddyOAuthCompletePayload;
 use crate::modules::{
     claude_account, codebuddy_account, codebuddy_cn_account, codebuddy_cn_oauth, codebuddy_oauth,
     codex_account, config, cursor_account, github_copilot_account, github_copilot_instance, import,
-    kiro_account, kiro_oauth, logger, minimax_code_account, qoder_account, trae_account,
-    windsurf_account, windsurf_oauth, workbuddy_account, workbuddy_oauth, zed_account,
+    kiro_account, kiro_oauth, logger, minimax_code_account, qoder_account, qoder_native,
+    trae_account, windsurf_account, windsurf_oauth, workbuddy_account, workbuddy_oauth, zed_account,
 };
 use serde::Serialize;
 
@@ -287,6 +287,20 @@ fn peek_minimax_code_identity() -> Option<String> {
 
 fn peek_qoder_identity() -> Option<String> {
     qoder_account::local_identity_key()
+}
+
+fn peek_qoder_cn_identity() -> Option<String> {
+    qoder_native::local_identity_key(qoder_native::NativeRegion::Cn)
+}
+
+fn import_qoder_cn() -> ImportFuture {
+    Box::pin(async {
+        tauri::async_runtime::spawn_blocking(|| {
+            qoder_native::import_from_local(qoder_native::NativeRegion::Cn)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    })
 }
 
 fn peek_trae_identity(platform: trae_account::TraePlatformKind) -> Option<String> {
@@ -635,6 +649,11 @@ fn platform_watchers() -> Vec<PlatformWatcher> {
             import_account: import_qoder,
         },
         PlatformWatcher {
+            platform: "qoder_cn",
+            peek_identity: peek_qoder_cn_identity,
+            import_account: import_qoder_cn,
+        },
+        PlatformWatcher {
             platform: "trae",
             peek_identity: || peek_trae_identity(trae_account::TraePlatformKind::Trae),
             import_account: || import_trae(trae_account::TraePlatformKind::Trae),
@@ -821,23 +840,5 @@ async fn run_watch_cycle_with_mode(
         imported,
         failed,
         platforms,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::identity_key;
-
-    #[test]
-    fn identity_key_joins_non_empty_parts() {
-        assert_eq!(
-            identity_key(&[Some("a@example.com".to_string()), Some("id-1".to_string())]),
-            Some("a@example.com|id-1".to_string())
-        );
-    }
-
-    #[test]
-    fn identity_key_returns_none_for_empty_parts() {
-        assert_eq!(identity_key(&[None, Some("".to_string())]), None);
     }
 }

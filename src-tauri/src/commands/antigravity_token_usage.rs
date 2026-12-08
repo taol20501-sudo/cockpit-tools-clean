@@ -1,10 +1,18 @@
 use crate::modules::antigravity_token_usage::{
     self,
     types::{
-        AntigravityTokenUsageSettings, ConversationDetailResponse, DashboardBundleResponse,
-        DashboardQueryRequest,
+        AntigravityRehydrateStatus, AntigravityTokenUsageSettings, ConversationDetailResponse,
+        DashboardBundleResponse, DashboardQueryRequest,
     },
 };
+
+#[tauri::command]
+pub async fn antigravity_query_account_window_costs(
+    windows: Vec<antigravity_token_usage::AccountWindow>,
+) -> Result<Vec<antigravity_token_usage::AccountWindowCost>, String> {
+    tokio::task::spawn_blocking(move || antigravity_token_usage::query_account_window_costs(windows))
+        .await.map_err(|error| error.to_string())?
+}
 
 #[tauri::command]
 pub async fn antigravity_query_token_usage(
@@ -56,4 +64,13 @@ pub async fn antigravity_set_token_usage_data_dir(
     })
     .await
     .map_err(|e| format!("Antigravity set token usage data dir task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn antigravity_set_rehydrate_enabled(
+    enabled: bool,
+) -> Result<AntigravityRehydrateStatus, String> {
+    tokio::task::spawn_blocking(move || antigravity_token_usage::toggle_rehydrate_hook(enabled))
+        .await
+        .map_err(|e| format!("Antigravity rehydrate hook toggle task failed: {e}"))?
 }

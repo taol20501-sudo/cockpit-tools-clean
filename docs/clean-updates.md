@@ -3,7 +3,9 @@
 This document describes the fork-specific automation; upstream release instructions
 do not override these Clean safeguards.
 
-- `Sync Upstream` checks upstream main every three hours (GitHub schedules may be delayed).
+- `Sync Upstream` checks the upstream latest stable release tag every three hours
+  (GitHub schedules may be delayed). Unreleased changes on upstream main are
+  picked up when upstream publishes a stable release.
 - It merges upstream code, preserves the Clean application identity and updater
   public key, and runs `scripts/verify-clean-edition.cjs` before pushing.
 - The scheduled merge preserves Clean's GitHub workflows, composite actions and

@@ -13,7 +13,7 @@
     const state = root.__cockpitEnhancements;
     // STATE_SCRIPT has already checked ownership and the complete installed
     // feature mask before preserving an active graph on transport reattach.
-    if (state?.nativePatchState === "active" && state.nativePredictionPatchState === "ready"
+    if (state?.nativePatchState === "active" && ["ready", "active"].includes(state.nativePredictionPatchState)
       && state.nativePredictions === true && (state.apiKeyAuthVerified === true || state.apiService === true))
       root.__cockpitNativePredictions.setReady(true);
     if (typeof module === "object" && module.exports) module.exports = root.__cockpitNativePredictions;
@@ -104,7 +104,9 @@
     if (latest !== target.latestTurnId) return false;
     const metadata = await wait(manager.getCachedConversationMetadata(target.threadId));
     return metadata != null && metadata.latestTurnId === target.latestTurnId
-      && metadata.streamRole?.role === "owner" && !metadata.ephemeral && !metadata.sideConversation
+      && (metadata.streamRole?.role === "owner"
+        || metadata.streamRole == null && metadata.historyAttached === true)
+      && !metadata.ephemeral && !metadata.sideConversation
       && !["inProgress", "running", "active"].includes(metadata.status)
       && metadata.activeTurnId == null;
   }
@@ -292,7 +294,7 @@
     let perHost = services.get(scope);
     if (!perHost) { perHost = new Map(); services.set(scope, perHost); }
     const cached = perHost.get(hostId);
-    if (cached?.original === original) return cached.service;
+    if (cached && cached.original === original) return cached.service;
     const service = {
       async isEnabledByRemoteConfig() {
         if (!allow(hostId)) return original?.isEnabledByRemoteConfig?.() ?? false;
@@ -407,6 +409,7 @@
 
   const api = { version: VERSION, transform, transformInitial: transform, transformModule: transform, inspect: transform, setReady,
     runtime: { allow, register, update, serviceFor,
+      rspackServiceFor: (scope, host, original) => allow(host) ? serviceFor(scope, host, original) : original,
       // Revocation stops all work immediately. Keep the inert getter reference
       // so a verified graph can be adopted after a transport-only reconnect;
       // it still needs an explicit setReady(true) from that graph's owner.

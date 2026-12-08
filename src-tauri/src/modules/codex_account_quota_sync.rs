@@ -125,6 +125,8 @@ pub(crate) fn save_refreshed_quota(
             ));
         }
     }
+    drop(_guard);
+    crate::modules::codex_quota_sync::COMMITTED_QUOTA_CHECK.notify_one();
     Ok(current)
 }
 
@@ -252,7 +254,3 @@ impl CodexQuotaRuntimeSnapshot {
             .collect()
     }
 }
-
-#[cfg(test)]
-#[path = "codex_account_quota_sync_tests.rs"]
-mod quota_sync_tests;

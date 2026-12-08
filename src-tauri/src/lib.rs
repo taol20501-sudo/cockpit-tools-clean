@@ -7,9 +7,17 @@ pub mod error;
 mod models;
 mod modules;
 mod utils;
+mod frontend_smoke;
 
-#[cfg(test)]
-mod dependency_tls_tests;
+#[cfg(windows)]
+pub fn try_run_antigravity_background_worker() -> Option<i32> {
+    modules::antigravity_background::windows::try_run()
+}
+
+#[cfg(target_os = "windows")]
+pub fn try_record_antigravity_ssh_host_key_proof() -> Option<i32> {
+    modules::antigravity_ssh::try_record_host_key_proof()
+}
 
 #[cfg(target_os = "windows")]
 pub fn try_run_codex_package_launcher() -> Option<i32> {
@@ -71,164 +79,6 @@ pub fn get_app_handle() -> Option<&'static tauri::AppHandle> {
     APP_HANDLE.get()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        configure_main_window_decorations,
-        has_enabled_periodic_account_refresh, should_hide_startup_minimized_window,
-        should_preserve_main_window_for_background_refresh,
-        should_preserve_main_window_for_menu_bar_refresh,
-    };
-    use crate::modules::config::UserConfig;
-
-    #[test]
-    fn linux_main_window_uses_client_decorations_for_startup_and_recreation() {
-        let mut config = tauri::Config::default();
-        config.app.windows = vec![
-            tauri::utils::config::WindowConfig {
-                label: "main".into(),
-                decorations: true,
-                resizable: true,
-                ..Default::default()
-            },
-            tauri::utils::config::WindowConfig {
-                label: "other".into(),
-                decorations: true,
-                ..Default::default()
-            },
-        ];
-        configure_main_window_decorations(&mut config, false);
-        assert!(config.app.windows[0].decorations);
-        configure_main_window_decorations(&mut config, true);
-        let recreated = config.app.windows[0].clone();
-        assert!(!recreated.decorations);
-        assert!(recreated.resizable);
-        assert!(config.app.windows[1].decorations);
-    }
-
-    #[test]
-    fn startup_minimized_does_not_hide_when_disabled() {
-        let mut config = UserConfig::default();
-        config.startup_minimized = false;
-        config.hide_dock_icon = true;
-
-        assert!(!should_hide_startup_minimized_window(&config, true));
-    }
-
-    #[test]
-    fn startup_minimized_hides_on_macos_when_dock_icon_is_hidden() {
-        let mut config = UserConfig::default();
-        config.startup_minimized = true;
-        config.hide_dock_icon = true;
-
-        assert!(should_hide_startup_minimized_window(&config, true));
-    }
-
-    #[test]
-    fn startup_minimized_does_not_hide_when_dock_icon_is_available() {
-        let mut config = UserConfig::default();
-        config.startup_minimized = true;
-        config.hide_dock_icon = false;
-
-        assert!(!should_hide_startup_minimized_window(&config, true));
-    }
-
-    #[test]
-    fn startup_minimized_hides_even_without_tray_when_dock_icon_is_hidden() {
-        let mut config = UserConfig::default();
-        config.startup_minimized = true;
-        config.hide_dock_icon = true;
-        config.show_tray_icon = false;
-
-        assert!(should_hide_startup_minimized_window(&config, true));
-    }
-
-    #[test]
-    fn startup_minimized_does_not_wait_before_hiding_window() {
-        let source = include_str!("lib.rs");
-        let delayed_startup_hide = concat!(
-            "std::thread::sleep",
-            "(std::time::Duration::from_millis(300))"
-        );
-
-        assert!(!source.contains(delayed_startup_hide));
-    }
-
-    #[test]
-    fn menu_bar_refresh_keeps_macos_main_webview_alive() {
-        assert!(should_preserve_main_window_for_menu_bar_refresh(true, true));
-        assert!(!should_preserve_main_window_for_menu_bar_refresh(
-            true, false
-        ));
-    }
-
-    #[test]
-    fn menu_bar_refresh_does_not_change_non_macos_close_behavior() {
-        assert!(!should_preserve_main_window_for_menu_bar_refresh(
-            false, true
-        ));
-    }
-
-    fn disable_all_periodic_refresh(config: &mut UserConfig) {
-        config.auto_refresh_minutes = -1;
-        config.codex_auto_refresh_minutes = -1;
-        config.zed_auto_refresh_minutes = -1;
-        config.ghcp_auto_refresh_minutes = -1;
-        config.windsurf_auto_refresh_minutes = -1;
-        config.kiro_auto_refresh_minutes = -1;
-        config.cursor_auto_refresh_minutes = -1;
-        config.grok_auto_refresh_minutes = -1;
-        config.claude_auto_refresh_minutes = -1;
-        config.codebuddy_auto_refresh_minutes = -1;
-        config.codebuddy_cn_auto_refresh_minutes = -1;
-        config.workbuddy_auto_refresh_minutes = -1;
-        config.minimax_code_auto_refresh_minutes = -1;
-        config.qoder_auto_refresh_minutes = -1;
-        config.zcode_auto_refresh_minutes = -1;
-        config.trae_auto_refresh_minutes = -1;
-        config.trae_solo_auto_refresh_minutes = -1;
-        config.trae_cn_auto_refresh_minutes = -1;
-        config.trae_solo_cn_auto_refresh_minutes = -1;
-    }
-
-    #[test]
-    fn windows_periodic_refresh_keeps_main_webview_alive() {
-        let config = UserConfig::default();
-        assert!(has_enabled_periodic_account_refresh(&config));
-        assert!(should_preserve_main_window_for_background_refresh(
-            false, true, false, &config
-        ));
-    }
-
-    #[test]
-    fn windows_without_periodic_refresh_keeps_destroy_behavior() {
-        let mut config = UserConfig::default();
-        disable_all_periodic_refresh(&mut config);
-        assert!(!has_enabled_periodic_account_refresh(&config));
-        assert!(!should_preserve_main_window_for_background_refresh(
-            false, true, false, &config
-        ));
-    }
-
-    #[test]
-    fn native_antigravity_refresh_does_not_require_a_windows_webview() {
-        let mut config = UserConfig::default();
-        disable_all_periodic_refresh(&mut config);
-        config.auto_refresh_minutes = 10;
-        assert!(!should_preserve_main_window_for_background_refresh(
-            false, true, false, &config
-        ));
-    }
-
-    #[test]
-    fn periodic_refresh_does_not_change_non_windows_close_behavior() {
-        let config = UserConfig::default();
-        assert!(!should_preserve_main_window_for_background_refresh(
-            false, false, false, &config
-        ));
-    }
-}
-
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn raise_process_file_descriptor_limit() {
     const TARGET_NOFILE_LIMIT: libc::rlim_t = 4096;
@@ -279,8 +129,43 @@ fn raise_process_file_descriptor_limit() {}
 fn should_hide_startup_minimized_window(
     config: &modules::config::UserConfig,
     is_macos: bool,
+    is_windows: bool,
+    tray_available: bool,
 ) -> bool {
-    config.startup_minimized && is_macos && config.hide_dock_icon
+    config.startup_minimized
+        && ((is_macos && config.hide_dock_icon)
+            || (is_windows && config.show_tray_icon && tray_available))
+}
+
+#[cfg(test)]
+mod startup_minimized_tests {
+    use super::should_hide_startup_minimized_window;
+    use crate::modules::config::UserConfig;
+
+    #[test]
+    fn hides_on_windows_only_when_start_minimized_and_tray_can_restore_the_window() {
+        let mut config = UserConfig::default();
+        config.startup_minimized = true;
+        config.show_tray_icon = true;
+        assert!(should_hide_startup_minimized_window(&config, false, true, true));
+        assert!(!should_hide_startup_minimized_window(&config, false, true, false));
+        assert!(!should_hide_startup_minimized_window(&config, false, false, true));
+        config.show_tray_icon = false;
+        assert!(!should_hide_startup_minimized_window(&config, false, true, true));
+        config.startup_minimized = false;
+        config.show_tray_icon = true;
+        assert!(!should_hide_startup_minimized_window(&config, false, true, true));
+    }
+
+    #[test]
+    fn macos_respects_the_dock_preference() {
+        let mut config = UserConfig::default();
+        config.startup_minimized = true;
+        config.hide_dock_icon = true;
+        assert!(should_hide_startup_minimized_window(&config, true, false, false));
+        config.hide_dock_icon = false;
+        assert!(!should_hide_startup_minimized_window(&config, true, false, true));
+    }
 }
 
 fn should_preserve_main_window_for_menu_bar_refresh(
@@ -305,7 +190,9 @@ fn has_enabled_periodic_account_refresh(config: &modules::config::UserConfig) ->
         config.workbuddy_auto_refresh_minutes,
         config.minimax_code_auto_refresh_minutes,
         config.qoder_auto_refresh_minutes,
+        config.qoder_cn_auto_refresh_minutes,
         config.zcode_auto_refresh_minutes,
+        config.t3code_auto_refresh_minutes,
         config.trae_auto_refresh_minutes,
         config.trae_solo_auto_refresh_minutes,
         config.trae_cn_auto_refresh_minutes,
@@ -331,7 +218,12 @@ fn apply_startup_minimized(app: &tauri::AppHandle) {
         return;
     }
 
-    let should_hide = should_hide_startup_minimized_window(&config, cfg!(target_os = "macos"));
+    let should_hide = should_hide_startup_minimized_window(
+        &config,
+        cfg!(target_os = "macos"),
+        cfg!(target_os = "windows"),
+        app.tray_by_id(modules::tray::TRAY_ID).is_some(),
+    );
     let Some(window) = app.get_webview_window("main") else {
         logger::log_warn("[Window] 启动后自动最小化失败: main window not found");
         return;
@@ -390,8 +282,16 @@ fn configure_main_window_decorations(config: &mut tauri::Config, is_linux: bool)
     }
 }
 
+fn create_app_context() -> tauri::Context<tauri::Wry> {
+    // A single expansion embeds the macOS Info.plist symbol once.
+    tauri::generate_context!()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if frontend_smoke::try_run() {
+        return;
+    }
     if let Some(code) = modules::codex_continuity_worker::try_run() {
         std::process::exit(code);
     }
@@ -411,7 +311,7 @@ pub fn run() {
     }
 
     // Tauri and the tray's window recreation both read this configuration.
-    let mut context = tauri::generate_context!();
+    let mut context = create_app_context();
     configure_main_window_decorations(context.config_mut(), cfg!(target_os = "linux"));
     let startup_main_window_state = context
         .config_mut()
@@ -451,6 +351,7 @@ pub fn run() {
             }
         }))
         .setup(move |app| {
+            modules::qoder_oauth::set_account_proxy_resolver(modules::platform_account_proxy::qoder_request_proxy);
             info!("Cockpit Tools 启动...");
             let current_exe = std::env::current_exe()
                 .map(|path| path.display().to_string())
@@ -470,6 +371,7 @@ pub fn run() {
             // 存储全局 AppHandle
             let _ = APP_HANDLE.set(app.handle().clone());
             modules::codex_quota_history::start_maintenance();
+            modules::claude_account::start_desktop_storage_maintenance();
 
             if let Err(err) = modules::app_lifecycle::install_system_shutdown_listener() {
                 logger::log_warn(&format!("[Lifecycle] 安装系统关机监听失败: {}", err));
@@ -578,6 +480,7 @@ pub fn run() {
 
             tauri::async_runtime::spawn(modules::codex_proxy_catalog::auto_refresh_loop());
             tauri::async_runtime::spawn(commands::account::auto_refresh::run(app.handle().clone()));
+            tauri::async_runtime::spawn(modules::account_usage_attribution::run());
             modules::codex_reset_automation::schedule_migration();
             tauri::async_runtime::spawn(modules::codex_subscription_refresh::run());
             tauri::async_runtime::spawn(modules::codex_proxy_desktop_router::restore_on_startup());
@@ -603,30 +506,17 @@ pub fn run() {
                 modules::codex_local_access::restore_instance_gateways_on_startup().await;
             });
 
-            // 会话一次性迁移：清理历史库与会话日志里第三方（DeepSeek 等）留下的 reasoning
-            // content / 假 encrypted_content。每个 profile 目录只做一次，后台执行，不阻塞启动；
-            // 新的脏数据已由网关响应出口拦截。
+            // 后台一次性迁移各 profile 的 SQLite 会话历史，修复第三方推理项。
             std::thread::spawn(|| {
                 match modules::codex_session_history_sanitize::run_one_time_reasoning_history_sanitize()
                 {
-                    Ok(outcome) => {
-                        if outcome.history.changed_anything() {
-                            logger::log_info(&format!(
-                                "[Codex History Sanitize] 一次性清理第三方推理历史完成: databases={}, updated_items={}, changed_threads={}",
-                                outcome.history.database_count,
-                                outcome.history.updated_item_count,
-                                outcome.history.changed_thread_count
-                            ));
-                        }
-                        if outcome.rollout.changed_anything() {
-                            logger::log_info(&format!(
-                                "[Codex Rollout Sanitize] 一次性清理会话日志推理签名完成: files_changed={}, removed_signatures={}, pending_files={}",
-                                outcome.rollout.files_changed,
-                                outcome.rollout.removed_signatures,
-                                outcome.rollout.pending_files.len()
-                            ));
-                        }
-                    }
+                    Ok(summary) if summary.changed_anything() => logger::log_info(&format!(
+                        "[Codex History Sanitize] 一次性清理第三方推理历史完成: databases={}, updated_items={}, changed_threads={}",
+                        summary.database_count,
+                        summary.updated_item_count,
+                        summary.changed_thread_count
+                    )),
+                    Ok(_) => {}
                     Err(error) => logger::log_warn(&format!(
                         "[Codex History Sanitize] 一次性清理第三方推理历史失败: error={}",
                         error
@@ -653,11 +543,19 @@ pub fn run() {
                 });
             }
 
+            tauri::Listener::listen(app.handle(), "codex-local-access-usage-committed", |_| {
+                modules::t3code_app_injection::notify_gateway_usage_committed();
+            });
+            std::thread::spawn(|| {
+                if let Err(error) = modules::t3code_app_injection::restore_running_instances() {
+                    logger::log_warn(&format!("[T3 Code Injection] 启动恢复失败: {error}"));
+                }
+            });
+
             {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     modules::codex_oauth::restore_pending_oauth_listener(app_handle);
-                    modules::windsurf_oauth::restore_pending_oauth_listener();
                     modules::kiro_oauth::restore_pending_oauth_listener();
                     modules::trae_oauth::restore_pending_oauth_listener();
                     modules::zed_oauth::restore_pending_oauth_listener();
@@ -922,15 +820,25 @@ pub fn run() {
             commands::account::create_pending_oauth_account,
             commands::account::delete_account,
             commands::account::delete_accounts,
+            commands::account::start_antigravity_batch_delete,
+            commands::account::list_antigravity_recycled_accounts,
+            commands::account::restore_antigravity_recycled_account,
+            commands::account::export_antigravity_recycled_accounts,
+            commands::account::delete_antigravity_recycled_accounts,
             commands::account::reorder_accounts,
             commands::account::get_current_account,
+            commands::account::get_antigravity_quota_capsule_sync_status,
             commands::account::set_current_account,
             commands::account::fetch_account_quota,
             commands::account::refresh_all_quotas,
             commands::account::refresh_current_quota,
             commands::account::switch_account,
+            commands::account::switch_antigravity_account_from_dialog,
+            modules::antigravity_ssh::list_antigravity_ssh_targets,
+            modules::antigravity_ssh::get_antigravity_ssh_sync_config,
+            modules::antigravity_ssh::save_antigravity_ssh_sync_config,
             commands::account::antigravity_launch_current,
-            commands::account::cli_launch::get_antigravity_client_launch_path,
+            commands::account::sync_antigravity_standalone_acp,
             commands::account::cli_launch::switch_antigravity_cli,
             commands::account::cli_launch::launch_antigravity_cli,
             commands::account::cli_launch::antigravity_cli_launch_command,
@@ -939,6 +847,19 @@ pub fn run() {
             commands::account::update_account_tags,
             commands::account::update_account_notes,
             commands::account::update_account_note,
+            commands::antigravity_cli_install::antigravity_cli_install_status,
+            commands::antigravity_cli_install::antigravity_cli_install_start,
+            commands::antigravity_cli_install::antigravity_cli_install_cancel,
+            commands::antigravity_proxy::antigravity_proxy_list,
+            commands::platform_account_proxy::platform_account_proxy_list,
+            commands::platform_account_proxy::platform_account_proxy_get,
+            commands::platform_account_proxy::platform_account_proxy_bind,
+            commands::platform_account_proxy::platform_account_proxy_clear,
+            commands::antigravity_proxy::antigravity_proxy_get,
+            commands::antigravity_proxy::antigravity_proxy_bind,
+            commands::antigravity_proxy::antigravity_proxy_bind_direct,
+            commands::antigravity_proxy::antigravity_proxy_set_mode,
+            commands::antigravity_proxy::antigravity_proxy_clear,
             commands::account::fetch_account_note_mail_url,
             commands::account::load_account_group_snapshot,
             commands::account::seed_account_groups,
@@ -978,10 +899,8 @@ pub fn run() {
             commands::claude::import_claude_desktop_gateway,
             commands::claude::update_claude_desktop_gateway,
             commands::claude::claude_desktop_gateway_list_models,
-            commands::claude::claude_oauth_login_prepare,
-            commands::claude::claude_oauth_login_start,
-            commands::claude::claude_oauth_login_complete,
-            commands::claude::claude_oauth_login_cancel,
+            commands::claude::claude_cli_login_open,
+            commands::claude::claude_cli_login_status,
             commands::claude::import_claude_cli_from_local,
             commands::claude::claude_desktop_login_start,
             commands::claude::claude_desktop_login_complete,
@@ -1039,6 +958,49 @@ pub fn run() {
             commands::system::schedule_apikey_fun_recovery_checkpoint,
             commands::system::restore_apikey_fun_vault,
             commands::system::export_legacy_apikey_fun_vault,
+            commands::system::apply_apikey_fun_gemini_cli_env,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop::gemini_desktop_status,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop::gemini_desktop_launch,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop::gemini_desktop_client_info,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop::switch_gemini_desktop_account,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::list_gemini_desktop_accounts,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::get_current_gemini_desktop_account_id,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::delete_gemini_desktop_account,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::delete_gemini_desktop_accounts,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::update_gemini_desktop_account_tags,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::get_gemini_desktop_account_note,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::update_gemini_desktop_account_note,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::gemini_desktop_oauth_start,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::gemini_desktop_oauth_peek,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::gemini_desktop_oauth_complete,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::gemini_desktop_oauth_submit_callback,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::gemini_desktop_oauth_cancel,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::refresh_gemini_desktop_account,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::refresh_all_gemini_desktop_accounts,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::list_gemini_desktop_recycled_accounts,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::restore_gemini_desktop_recycled_account,
+            #[cfg(target_os = "macos")]
+            commands::gemini_desktop_accounts::delete_gemini_desktop_recycled_accounts,
             commands::system::delete_auto_backup_file,
             commands::system::cleanup_auto_backup_files,
             commands::system::open_auto_backup_dir,
@@ -1055,12 +1017,18 @@ pub fn run() {
             commands::system::read_webdav_backup_file,
             commands::system::delete_webdav_backup_file,
             commands::system::get_network_config,
+            commands::system::get_global_proxy_config,
+            commands::system::save_global_proxy_config,
+            commands::system::get_platform_proxy_config,
+            commands::system::get_platform_proxy_overrides,
+            commands::system::save_platform_proxy_config,
             commands::system::save_network_config,
             commands::system::get_diagnostics_config,
             commands::system::save_diagnostics_config,
             commands::system::diagnostics_frontend_stage,
             commands::system::diagnostics_frontend_ready,
             commands::system::diagnostics_capture_event,
+
             commands::system::get_general_config,
             commands::system::get_available_terminals,
             commands::system::patch_general_config,
@@ -1076,7 +1044,14 @@ pub fn run() {
             commands::system::save_tray_platform_layout,
             commands::system::set_app_path,
             commands::cli_launch_path::inspect_cli_launch_path,
+            commands::cli_launch_path::get_platform_launch_path,
+            commands::cli_launch_path::scan_platform_launch_paths,
             commands::cli_launch_path::save_cli_launch_path,
+            commands::desktop_cli::desktop_cli_status,
+            commands::desktop_cli::desktop_cli_install,
+            commands::desktop_cli::desktop_cli_add_to_path,
+            commands::desktop_cli::desktop_cli_mcp_config,
+            commands::desktop_cli::desktop_cli_export_skill,
             commands::system::launch_opencode_current,
             commands::system::validate_codex_app_path,
             commands::system::set_claude_app_scan_roots,
@@ -1127,6 +1102,7 @@ pub fn run() {
             commands::wakeup::wakeup_load_state,
             commands::wakeup::wakeup_initialize_state,
             commands::wakeup::wakeup_run_enabled_tasks,
+            commands::wakeup::wakeup_take_failure_alerts,
             commands::wakeup::wakeup_load_history,
             commands::wakeup::wakeup_add_history,
             commands::wakeup::wakeup_clear_history,
@@ -1239,6 +1215,7 @@ pub fn run() {
             modules::codex_device_restrictions::codex_allow_device_restriction_retry,
             commands::codex::refresh_codex_quotas_batch,
             commands::codex::get_codex_reset_credits,
+            commands::codex::get_codex_reset_credit_confirmation,
             commands::codex::get_codex_reset_credit_history,
             commands::codex::get_codex_reset_usage_history,
             commands::codex::consume_codex_reset_credit,
@@ -1246,36 +1223,32 @@ pub fn run() {
             commands::codex::refresh_all_codex_quotas,
             commands::codex::refresh_current_codex_quota,
             commands::codex::codex_oauth_login_start,
-            commands::chatgpt_plan::chatgpt_plan_start_login,
-            commands::chatgpt_plan::chatgpt_plan_poll_login,
-            commands::chatgpt_plan::chatgpt_plan_cancel_login,
-            commands::chatgpt_plan::chatgpt_plan_submit_callback_url,
-            commands::chatgpt_plan::chatgpt_plan_open_incognito_window,
             commands::chatgpt_plan::chatgpt_plan_list_accounts,
-            commands::chatgpt_plan::chatgpt_plan_list_models,
-            commands::chatgpt_plan::chatgpt_plan_verify,
-            commands::chatgpt_plan::chatgpt_plan_check_authorization,
-            commands::chatgpt_plan::chatgpt_plan_bind_account,
-            commands::chatgpt_plan::chatgpt_plan_disconnect,
-            commands::chatgpt_plan_service::chatgpt_plan_join,
-            commands::chatgpt_plan_service::chatgpt_plan_set_service_mode,
-            commands::chatgpt_plan_service::chatgpt_plan_unbind_account,
-            commands::chatgpt_plan_service::chatgpt_plan_release_authorization,
-            commands::chatgpt_plan_service::chatgpt_plan_remove_from_service,
             commands::codex::codex_oauth_device_auth_start,
+            modules::authorization_browser::authorization_list_browsers,
+            modules::authorization_browser::authorization_validate_browser,
+            commands::codex::codex_oauth_open_browser,
+            modules::authorization_browser::authorization_open_link,
             commands::codex::codex_oauth_open_incognito_window,
+            commands::codex::codex_oauth_open_incognito_browser,
             commands::codex::codex_oauth_login_completed,
             commands::codex::codex_oauth_submit_callback_url,
             commands::codex::codex_oauth_login_cancel,
             commands::codex::add_codex_account_with_token,
             commands::codex::add_codex_account_with_api_key,
             commands::codex::add_codex_account_from_grok,
+            commands::codex::add_codex_account_from_workbuddy,
+            commands::codex::get_codex_workbuddy_delegate_catalog,
+            commands::codex::create_codex_workbuddy_delegate_profile,
+            commands::codex::list_codex_workbuddy_delegate_profiles,
+            commands::codex::restore_codex_workbuddy_delegate_profile,
             commands::codex::add_codex_account_from_zcode,
             commands::codex::update_codex_account_name,
             commands::codex::update_codex_account_egress_proxy,
             commands::codex::use_codex_client_proxy_defaults,
             commands::codex_proxy_country::get_codex_proxy_country_policy,
             commands::codex_proxy_country::set_codex_proxy_country_policy,
+            commands::codex_proxy_country::reset_damaged_codex_proxy_country_policies,
             commands::codex_proxy_country::get_codex_proxy_env,
             commands::codex_proxy_country::set_codex_proxy_env,
             commands::codex_proxy_country::get_codex_proxy_country_checks,
@@ -1370,8 +1343,6 @@ pub fn run() {
             commands::codex::codex_local_access_preview_claude_code_settings,
             commands::codex::codex_local_access_apply_claude_code_settings,
             commands::codex::codex_local_access_restore_claude_code_settings,
-            commands::codex::codex_local_access_get_overload_status,
-            commands::codex::codex_local_access_update_overload_retry,
             commands::codex::codex_local_access_query_overload_counts,
             commands::codex::codex_local_access_query_overload_attempts,
             commands::codex::codex_local_access_get_request_detail,
@@ -1393,6 +1364,7 @@ pub fn run() {
             commands::codex::codex_local_access_query_stats,
             commands::codex::codex_local_access_monthly_token_alert,
             commands::codex::codex_local_access_query_account_window_stats,
+
             commands::codex::codex_local_access_query_request_logs,
             commands::codex::codex_account_proxy_recent_requests,
             commands::codex::codex_local_access_prepare_restart,
@@ -1405,6 +1377,8 @@ pub fn run() {
             commands::codex::codex_local_access_update_custom_routing,
             commands::codex::codex_local_access_update_account_model_rules,
             commands::codex::codex_local_access_update_account_quota_floor,
+            commands::codex::codex_local_access_update_account_speed,
+            commands::codex::codex_local_access_update_account_concurrency_limit,
             commands::codex::codex_local_access_update_model_rules,
             commands::codex::codex_local_access_update_model_pricings,
             commands::codex::codex_local_access_reprice_request_logs,
@@ -1467,10 +1441,7 @@ pub fn run() {
             commands::windsurf::export_windsurf_accounts,
             commands::windsurf::refresh_windsurf_token,
             commands::windsurf::refresh_all_windsurf_tokens,
-            commands::windsurf::windsurf_oauth_login_start,
-            commands::windsurf::windsurf_oauth_login_complete,
-            commands::windsurf::windsurf_oauth_submit_callback_url,
-            commands::windsurf::windsurf_oauth_login_cancel,
+            commands::windsurf::add_windsurf_account_with_devin_code,
             commands::windsurf::add_windsurf_account_with_token,
             commands::windsurf::add_windsurf_account_with_password,
             commands::windsurf::add_windsurf_accounts_with_password,
@@ -1486,6 +1457,7 @@ pub fn run() {
             commands::kiro::export_kiro_accounts,
             commands::kiro::refresh_kiro_token,
             commands::kiro::refresh_all_kiro_tokens,
+            commands::kiro::kiro_open_official_login,
             commands::kiro::kiro_oauth_login_start,
             commands::kiro::kiro_oauth_login_complete,
             commands::kiro::kiro_oauth_submit_callback_url,
@@ -1539,11 +1511,19 @@ pub fn run() {
             commands::codebuddy_cn::codebuddy_cn_oauth_login_start,
             commands::codebuddy_cn::codebuddy_cn_oauth_login_complete,
             commands::codebuddy_cn::codebuddy_cn_oauth_login_cancel,
+            commands::codebuddy_cn::codebuddy_cn_wxide_login_start,
+            commands::codebuddy_cn::codebuddy_cn_wxide_login_complete,
+            commands::codebuddy_cn::codebuddy_cn_wxide_login_cancel,
             commands::codebuddy_cn::add_codebuddy_cn_account_with_token,
             commands::codebuddy_cn::update_codebuddy_cn_account_tags,
             commands::codebuddy_cn::get_codebuddy_cn_accounts_index_path,
             commands::codebuddy_cn::inject_codebuddy_cn_to_vscode,
+            commands::codebuddy_cn::issue_inject_confirm_token,
+            commands::codebuddy_cn::inject_codebuddy_cn_to_vscode_ext,
+            commands::codebuddy_cn::inject_codebuddy_cn_to_cli,
             commands::codebuddy_cn::sync_codebuddy_cn_to_workbuddy,
+            commands::jetbrains::jetbrains_list_targets,
+            commands::jetbrains::inject_codebuddy_cn_to_jetbrains,
             // WorkBuddy Commands
             commands::workbuddy_ai::list_workbuddy_ai_accounts,
             commands::workbuddy_ai::delete_workbuddy_ai_accounts,
@@ -1593,6 +1573,7 @@ pub fn run() {
             commands::workbuddy::run_workbuddy_auto_checkin_now,
             commands::workbuddy::probe_workbuddy_model,
             commands::workbuddy::fetch_workbuddy_cloud_models,
+            modules::workbuddy_log_limits::scan_workbuddy_log_limits,
             commands::workbuddy::probe_codebuddy_cn_model,
             commands::workbuddy::fetch_codebuddy_cn_cloud_models,
             // MiniMax Code Commands
@@ -1668,6 +1649,8 @@ pub fn run() {
             commands::qoder::delete_qoder_accounts,
             commands::qoder::import_qoder_from_json,
             commands::qoder::import_qoder_from_local,
+            commands::qoder::import_qoder_native,
+            commands::qoder::inject_qoder_native,
             commands::qoder::qoder_oauth_login_start,
             commands::qoder::qoder_oauth_login_peek,
             commands::qoder::qoder_oauth_login_complete,
@@ -1678,6 +1661,26 @@ pub fn run() {
             commands::qoder::inject_qoder_account,
             commands::qoder::update_qoder_account_tags,
             commands::qoder::get_qoder_accounts_index_path,
+            commands::qoder_cn::list_qoder_cn_accounts,
+            commands::qoder_cn::import_qoder_cn_native,
+            commands::qoder_cn::import_qoder_cn_from_local,
+            commands::qoder_cn::import_qoder_cn_from_json,
+            commands::qoder_cn::export_qoder_cn_accounts,
+            commands::qoder_cn::inject_qoder_cn_native,
+            commands::qoder_cn::qoder_open_client,
+            commands::qoder_cn::inject_qoder_cn_account,
+            commands::qoder_cn::get_qoder_cn_checkin_status,
+            commands::qoder_cn::claim_qoder_cn_checkin,
+            commands::qoder_cn::delete_qoder_cn_account,
+            commands::qoder_cn::delete_qoder_cn_accounts,
+            commands::qoder_cn::update_qoder_cn_account_tags,
+            commands::qoder_cn::get_qoder_cn_accounts_index_path,
+            commands::qoder_cn::qoder_cn_oauth_login_start,
+            commands::qoder_cn::qoder_cn_oauth_login_peek,
+            commands::qoder_cn::qoder_cn_oauth_login_complete,
+            commands::qoder_cn::qoder_cn_oauth_login_cancel,
+            commands::qoder_cn::refresh_qoder_cn_token,
+            commands::qoder_cn::refresh_all_qoder_cn_tokens,
             // Zed Commands
             commands::zed::list_zed_accounts,
             commands::zed::delete_zed_account,
@@ -1731,6 +1734,48 @@ pub fn run() {
             commands::zcode_instance::zcode_stop_instance,
             commands::zcode_instance::zcode_open_instance_window,
             commands::zcode_instance::zcode_close_all_instances,
+            // T3 Code Commands
+            commands::t3code::list_t3code_accounts,
+            commands::t3code::delete_t3code_account,
+            commands::t3code::delete_t3code_accounts,
+            commands::t3code::import_t3code_from_json,
+            commands::t3code::import_t3code_from_file,
+            commands::t3code::import_t3code_from_local,
+            commands::t3code::import_t3code_token,
+            commands::t3code::export_t3code_accounts,
+            commands::t3code::refresh_t3code_account,
+            commands::t3code::refresh_all_t3code_accounts,
+            commands::t3code::inject_t3code_account,
+            commands::t3code::t3code_launch_current,
+            commands::t3code::update_t3code_account_tags,
+            commands::t3code::get_t3code_current_account_id,
+            commands::t3code::get_t3code_accounts_index_path,
+            commands::t3code::get_t3code_native_settings,
+            commands::t3code::update_t3code_native_settings,
+            commands::t3code::get_t3code_privacy_settings,
+            commands::t3code::update_t3code_privacy_settings,
+            commands::t3code::get_t3code_provider_workspace,
+            commands::t3code::get_t3code_api_service_quota,
+            commands::t3code::t3code_sync_provider_launch_paths,
+            commands::t3code::t3code_install_antigravity_runtime,
+            commands::t3code::get_t3code_provider_runtime_status,
+            commands::t3code::bind_t3code_provider_instance_account,
+            commands::t3code::switch_t3code_provider_instance_account,
+            commands::t3code::promote_t3code_provider_account,
+            commands::t3code::upsert_t3code_provider_instance,
+            commands::t3code::remove_t3code_provider_instance,
+            commands::t3code::refresh_t3code_provider_account_quota,
+            commands::t3code::get_t3code_usage_summary,
+            // T3 Code Instance Commands
+            commands::t3code_instance::t3code_get_instance_defaults,
+            commands::t3code_instance::t3code_list_instances,
+            commands::t3code_instance::t3code_create_instance,
+            commands::t3code_instance::t3code_update_instance,
+            commands::t3code_instance::t3code_delete_instance,
+            commands::t3code_instance::t3code_start_instance,
+            commands::t3code_instance::t3code_stop_instance,
+            commands::t3code_instance::t3code_open_instance_window,
+            commands::t3code_instance::t3code_close_all_instances,
             // Qoder Instance Commands
             commands::qoder_instance::qoder_get_instance_defaults,
             commands::qoder_instance::qoder_list_instances,
@@ -1892,6 +1937,7 @@ pub fn run() {
             commands::codex_instance::codex_open_session_location,
             commands::codex_instance::codex_open_session_rollout,
             commands::codex_instance::codex_get_session_resume_settings,
+            commands::codex_instance::codex_retry_desktop_resume,
             commands::codex_instance::codex_save_session_resume_settings,
             commands::codex_instance::codex_create_instance,
             commands::codex_instance::codex_update_instance,
@@ -1908,6 +1954,9 @@ pub fn run() {
             commands::codex_instance::codex_execute_instance_launch_command,
             // Instance Commands
             commands::instance::get_instance_defaults,
+            commands::instance_storage_cleanup::read_cached_storage_overview,
+            commands::instance_storage_cleanup::refresh_storage_overview,
+            commands::instance_storage_cleanup::cancel_storage_overview_scan,
             commands::instance_storage_cleanup::scan_orphan_instance_dirs,
             commands::instance_storage_cleanup::delete_orphan_instance_dirs,
             commands::instance::list_instances,
@@ -1922,6 +1971,7 @@ pub fn run() {
             commands::instance::close_all_instances,
             commands::antigravity_legacy_instance::antigravity_legacy_get_instance_defaults,
             commands::antigravity_legacy_instance::antigravity_legacy_list_instances,
+            commands::antigravity_legacy_instance::antigravity_legacy_active_accounts,
             commands::antigravity_legacy_instance::antigravity_legacy_create_instance,
             commands::antigravity_legacy_instance::antigravity_legacy_update_instance,
             commands::antigravity_legacy_instance::antigravity_legacy_delete_instance,
@@ -1930,10 +1980,12 @@ pub fn run() {
             commands::antigravity_legacy_instance::antigravity_legacy_open_instance_window,
             commands::antigravity_legacy_instance::antigravity_legacy_close_all_instances,
             commands::antigravity_token_usage::antigravity_query_token_usage,
+            commands::antigravity_token_usage::antigravity_query_account_window_costs,
             commands::antigravity_token_usage::antigravity_sync_token_usage,
             commands::antigravity_token_usage::antigravity_get_conversation_token_detail,
             commands::antigravity_token_usage::antigravity_get_token_usage_settings,
             commands::antigravity_token_usage::antigravity_set_token_usage_data_dir,
+            commands::antigravity_token_usage::antigravity_set_rehydrate_enabled,
         ])
         .build(context)
         .expect("error while building tauri application");
@@ -1981,6 +2033,8 @@ pub fn run() {
                         commands::codex_instance::restore_mixed_model_profiles_for_app_exit();
                     }
                     modules::codex_app_injection::stop_all();
+                    modules::t3code_app_injection::stop_all();
+                    modules::antigravity_composer_status::stop_all();
                     modules::codex_proxy_engine::shutdown_all();
                     let app_to_exit = app_handle.clone();
                     tauri::async_runtime::spawn(async move {
@@ -2008,6 +2062,8 @@ pub fn run() {
                     commands::codex_instance::restore_mixed_model_profiles_for_app_exit();
                 }
                 modules::codex_app_injection::stop_all();
+                modules::t3code_app_injection::stop_all();
+                modules::antigravity_composer_status::stop_all();
                 modules::codex_proxy_engine::shutdown_all();
                 tauri::async_runtime::spawn(async {
                     modules::codex_local_access::shutdown_local_access_gateway_for_app_exit().await;

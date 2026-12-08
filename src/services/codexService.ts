@@ -17,6 +17,10 @@ import {
   CodexReasoningEffort,
   CodexQuota,
   CodexResetCreditsSnapshot,
+  CodexResetCreditConfirmation,
+  CodexResetRedemptionOutcome,
+  CodexWorkbuddyDelegateCatalog,
+  CodexWorkbuddyDelegateProfile,
 } from '../types/codex';
 import { normalizeCodexSwitchError } from '../utils/codexSwitchAuthFailure';
 import type { CodexOAuthProxyUse } from '../utils/codexOAuthReauthProxy';
@@ -34,6 +38,30 @@ export interface CodexDeviceAuthStartResponse {
   userCode: string;
   verificationUrl: string;
   pollIntervalSeconds: number;
+}
+
+/** Read CLI initialization metadata only; this does not run a model prompt. */
+export function getCodexWorkbuddyDelegateCatalog(
+  workbuddyAccountId: string,
+  modelId?: string,
+): Promise<CodexWorkbuddyDelegateCatalog> {
+  return invoke('get_codex_workbuddy_delegate_catalog', { workbuddyAccountId, modelId: modelId ?? null });
+}
+
+export function createCodexWorkbuddyDelegateProfile(
+  workbuddyAccountId: string,
+  modelId: string,
+  reasoningEffort: string,
+): Promise<CodexWorkbuddyDelegateProfile> {
+  return invoke('create_codex_workbuddy_delegate_profile', { workbuddyAccountId, modelId, reasoningEffort });
+}
+
+export function listCodexWorkbuddyDelegateProfiles(): Promise<CodexWorkbuddyDelegateProfile[]> {
+  return invoke('list_codex_workbuddy_delegate_profiles');
+}
+
+export function restoreCodexWorkbuddyDelegateProfile(profileId: string): Promise<void> {
+  return invoke('restore_codex_workbuddy_delegate_profile', { profileId });
 }
 
 /** 列出所有 Codex 账号 */
@@ -564,8 +592,12 @@ export async function getCodexResetCredits(accountId: string): Promise<CodexRese
 }
 
 /** 消耗一次 Codex 主动重置次数 */
-export async function consumeCodexResetCredit(accountId: string): Promise<void> {
-  return await invoke('consume_codex_reset_credit', { accountId });
+export async function getCodexResetCreditConfirmation(accountId: string): Promise<CodexResetCreditConfirmation> {
+  return await invoke('get_codex_reset_credit_confirmation', { accountId });
+}
+
+export async function consumeCodexResetCredit(accountId: string, creditId: string): Promise<CodexResetRedemptionOutcome> {
+  return await invoke('consume_codex_reset_credit', { accountId, creditId });
 }
 
 /** 强制刷新单个账号的订阅信息 */
@@ -603,6 +635,10 @@ export async function startCodexOAuthLogin(
   });
 }
 
+export function openCodexOAuthBrowser(loginId: string, browserId: string): Promise<void> {
+  return invoke('codex_oauth_open_browser', { loginId, browserId });
+}
+
 /** 官方 Codex device-auth 流程：返回设备码并在后端轮询授权结果 */
 export async function startCodexDeviceAuth(): Promise<CodexDeviceAuthStartResponse> {
   return await invoke('codex_oauth_device_auth_start');
@@ -611,6 +647,11 @@ export async function startCodexDeviceAuth(): Promise<CodexDeviceAuthStartRespon
 /** 在内置无痕 WebView 中打开当前 Codex OAuth 授权地址 */
 export async function openCodexOAuthIncognitoWindow(authUrl: string): Promise<void> {
   await invoke('codex_oauth_open_incognito_window', { authUrl });
+}
+
+/** 使用系统浏览器无痕模式打开 Codex OAuth 授权地址 */
+export async function openCodexOAuthIncognitoBrowser(authUrl: string): Promise<void> {
+  await invoke('codex_oauth_open_incognito_browser', { authUrl });
 }
 
 /** 新 OAuth 流程：完成登录 */
@@ -714,6 +755,16 @@ export async function addCodexAccountFromGrok(
     grokAccountId,
     apiModelCatalog: options?.apiModelCatalog ?? null,
     accountName: options?.accountName ?? null,
+  });
+}
+
+export async function addCodexAccountFromWorkbuddy(
+  workbuddyAccountId: string,
+  accountName?: string | null,
+): Promise<CodexAccount> {
+  return await invoke('add_codex_account_from_workbuddy', {
+    workbuddyAccountId,
+    accountName: accountName ?? null,
   });
 }
 

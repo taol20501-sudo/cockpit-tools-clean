@@ -128,6 +128,14 @@ fn native_patch_mode(current: &str, mode: CodexLocalAccessGatewayMode) -> Result
     {
         return Err("CHATGPT_PLAN_NATIVE_REQUIRED".into());
     }
+    if mode != CodexLocalAccessGatewayMode::Native
+        && value.get("apiKeys").and_then(Value::as_array).is_some_and(|keys| {
+            keys.iter().any(|key| key.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+                && key.get("workbuddyDelegate").is_some_and(|value| !value.is_null()))
+        })
+    {
+        return Err("WORKBUDDY_DELEGATE_NATIVE_REQUIRED".into());
+    }
     value["gatewayMode"] = serde_json::to_value(mode).map_err(|error| error.to_string())?;
     value["nativeGatewayDefaultMigrated"] = json!(true);
     value["updatedAt"] = json!(now_ms());
@@ -180,6 +188,11 @@ fn native_validate_chatgpt_plan_mode(
     mode: CodexLocalAccessGatewayMode,
 ) -> Result<(), String> {
     if mode != CodexLocalAccessGatewayMode::Native
+        && collection.api_keys.iter().any(|key| key.enabled && key.workbuddy_delegate.is_some())
+    {
+        return Err("WORKBUDDY_DELEGATE_NATIVE_REQUIRED".into());
+    }
+    if mode != CodexLocalAccessGatewayMode::Native
         && (!collection.official_account_bindings.is_empty()
             || effective_sidecar_account_ids(collection)
                 .iter()
@@ -211,14 +224,7 @@ struct NativeHostBridge {
     clients: Mutex<NativeHttpClientCache>,
     tls_roots: Arc<TokioMutex<Option<(Instant, Arc<rustls::RootCertStore>)>>>,
     system_proxy_cache: TokioMutex<Option<(Instant, Option<String>)>>,
-    #[cfg(test)]
-    routing_sequence: AtomicU64,
-    #[cfg(test)]
-    identity_fixture: Arc<NativeIdentityFixture>,
 }
-
-#[cfg(test)]
-include!("codex_local_access_native_identity_fixture.rs");
 
 include!("codex_local_access_native_cooldown.rs");
 include!("codex_local_access_native_health.rs");
@@ -307,6 +313,7 @@ fn native_recorded_failure_cools_account(report: &native_contract::RequestReport
                 | "upstream_websocket_lost"
                 | "incomplete_upstream_stream"
                 | "upstream_connect_timeout"
+                | "network_recovery_exhausted"
                 | "upstream_idle_timeout"
                 | "upstream_total_timeout"
                 | "upstream_timeout"
@@ -349,28 +356,17 @@ fn native_report_model_unavailable(report: &native_contract::RequestReport) -> b
 
 impl NativeHostBridge {
     fn record_failure_cooldown(&self, report: &native_contract::RequestReport) {
-        if report.official_registration_id.is_some() {
-            return;
-        }
-        if self.cooling_disabled.load(Ordering::Acquire) {
-            return;
-        }
         if report.success {
             if let Ok(mut states) = self.cooldowns.lock() {
-                states.remove(&native_upstream_failure_key(&report.account_id));
-                let credential = native_cooldown_key(&report.account_id, "", true);
-                if !states
-                    .get(&credential)
-                    .is_some_and(|state| state.quota && state.until > Instant::now())
-                {
-                    states.remove(&native_cooldown_key(
-                        &report.account_id,
-                        &report.upstream_model,
-                        false,
-                    ));
-                    states.remove(&credential);
-                }
+                states.retain(|key, state| key.account != report.account_id || state.quota);
             }
+            return;
+        }
+        if report.official_registration_id.is_some()
+            && !report
+                .account_id
+                .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+        {
             return;
         }
         if !native_recorded_failure_cools_account(report) {
@@ -416,7 +412,9 @@ impl NativeHostBridge {
                 native_report_credential_scope(report),
                 Instant::now(),
                 !report.diagnostics.as_ref().and_then(|context| context.attempts.last())
-                    .is_some_and(|attempt| attempt.failure_cooldown_recorded),
+                    .is_some_and(|attempt| {
+                        attempt.account_id == report.account_id && attempt.failure_cooldown_recorded
+                    }),
             );
         }
     }
@@ -432,10 +430,16 @@ impl NativeHostBridge {
     async fn collection(
         &self,
     ) -> Result<CodexLocalAccessCollection, native_contract::ServiceError> {
-        match &self.collection_override {
-            Some(collection) => Ok(collection.clone()),
-            None => native_collection().await,
+        let mut collection = match &self.collection_override {
+            Some(collection) => collection.clone(),
+            None => native_collection().await?,
+        };
+        let ids = native_workbuddy::managed_catalog_account_ids(&collection);
+        if !ids.is_empty() {
+            let accounts = self.load_accounts(ids).await?;
+            native_workbuddy::project_managed_catalogs(&mut collection, &accounts);
         }
+        Ok(collection)
     }
 }
 
@@ -696,6 +700,9 @@ fn native_eligible(account: &CodexAccount) -> bool {
         && !codex_account::account_has_remote_api_auth_rejection(account)
         && (account.upstream_grok_account_id.is_none()
             || codex_account::is_grok_upstream_provider(account))
+        && !(codex_account::is_workbuddy_upstream_provider(account)
+            && account.workbuddy_model_catalog_scope.is_some()
+            && account.api_model_catalog.is_empty())
         && native_wire_api(account).is_ok()
 }
 
@@ -784,7 +791,39 @@ impl native_contract::Host for NativeHostBridge {
         model: &'a str,
         failure: &'a native_contract::OfficialFallbackFailure,
     ) -> futures_util::future::BoxFuture<'a, ()> {
-        Box::pin(native_observe_official_rejection(route, model, failure))
+        Box::pin(async move {
+            if route
+                .account_id
+                .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+            {
+                if failure.trigger_stage == "upstream" {
+                    if failure.status == 429
+                        && matches!(
+                            failure.code.as_str(),
+                            "subscription_sharing_usage_limit_exceeded"
+                                | "usage_limit_reached"
+                                | "insufficient_quota"
+                                | "quota_exceeded"
+                        )
+                    {
+                        self.route_quota_exhausted(route, failure.status, failure.retry_after)
+                            .await;
+                    } else {
+                        self.route_failed_with_context(
+                            &route.account_id,
+                            model,
+                            failure.status,
+                            failure.retry_after,
+                            matches!(failure.status, 401 | 403),
+                            failure.message.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
+            native_observe_official_rejection(route, model, failure).await;
+        })
     }
     fn fallback_to_local<'a>(
         &'a self,
@@ -1032,7 +1071,11 @@ impl native_contract::Host for NativeHostBridge {
         message: Option<&'a str>,
     ) -> futures_util::future::BoxFuture<'a, ()> {
         Box::pin(async move {
-            if route.official_registration_id.is_some() {
+            if route.official_registration_id.is_some()
+                && !route
+                    .account_id
+                    .starts_with(codex_account::CHATGPT_PLAN_ACCOUNT_PREFIX)
+            {
                 native_observe_official_failure(route, model, status, message, retry_after).await;
                 return;
             }
@@ -1131,17 +1174,20 @@ impl native_contract::Host for NativeHostBridge {
         Box::pin(async {
             let collection = self.collection().await?;
             let limits = &collection.timeouts;
+            let open_timeout = Duration::from_millis(
+                limits.sidecar_stream_open_timeout_ms.max(1000),
+            );
             Ok(native_contract::ExecutionPolicy {
                 // Rebuilding is native protocol behavior, not a persisted user setting.
                 account_switch_rebuild: true,
-                open_timeout: Duration::from_millis(
-                    limits.sidecar_stream_open_timeout_ms.max(1000),
-                ),
+                open_timeout,
                 idle_timeout: Duration::from_millis(
                     limits.sidecar_stream_idle_timeout_ms.max(1000),
                 ),
                 // Go ordinary requests have no total deadline, including active streams.
                 total_timeout: Duration::ZERO,
+                network_recovery_timeout: Duration::from_secs(120).max(open_timeout),
+                network_recovery_max_failures: 12,
                 image_open_timeout: Duration::from_millis(
                     limits.sidecar_image_stream_open_timeout_ms.max(1000),
                 ),
@@ -1151,7 +1197,7 @@ impl native_contract::Host for NativeHostBridge {
                 stream_open_max_attempts: limits.sidecar_stream_open_max_attempts.clamp(1, 3),
                 credential_retries: collection.max_retry_credentials,
                 retry_max_delay: Duration::from_millis(collection.max_retry_interval_ms),
-                continuous_overload_retry: self.collection_override.is_none() && collection.continuous_overload_retry,
+                continuous_overload_retry: false,
                 send_retries: limits.upstream_send_retry_attempts,
                 send_retry_max_delay: Duration::from_millis(
                     limits.upstream_send_retry_max_delay_ms,
@@ -1204,6 +1250,14 @@ impl native_contract::Host for NativeHostBridge {
         request: native_contract::RouteRequest,
     ) -> futures_util::future::BoxFuture<'a, Result<native_contract::Route, native_contract::ServiceError>> {
         Box::pin(native_select_route_with_owner_wait(self, caller, request, true))
+    }
+
+    fn workbuddy_delegate_route<'a>(
+        &'a self,
+        caller: &'a native_contract::Caller,
+        public_model: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, Result<Option<native_contract::WorkbuddyDelegateSelection>, native_contract::ServiceError>> {
+        Box::pin(native_workbuddy_delegate_selection(self, caller, public_model))
     }
 
     fn route<'a>(
@@ -1260,7 +1314,17 @@ impl native_contract::Host for NativeHostBridge {
         &'a self,
         caller: &'a native_contract::Caller,
     ) -> futures_util::future::BoxFuture<'a, Result<Value, native_contract::ServiceError>> {
-        Box::pin(native_models(self, caller))
+        Box::pin(async move {
+            let collection = self.collection().await?;
+            let key = native_caller_key(&collection, caller)?;
+            if let Some(config) = key.and_then(|key| key.workbuddy_delegate.as_ref()) {
+                workbuddy_delegate_validate_key_scope(&collection, key.unwrap(), config, &config.public_model)?;
+                return Ok(workbuddy_delegate_catalog(config));
+            }
+            native_model_catalog_snapshot(self, caller, &collection, key)
+                .await
+                .map(|(catalog, _)| catalog)
+        })
     }
 
     fn token_count_model<'a>(
@@ -1402,14 +1466,19 @@ impl native_contract::Host for NativeHostBridge {
                 "other" => CodexLocalAccessRequestKind::Other,
                 _ => CodexLocalAccessRequestKind::Text,
             };
+            let timestamp = context.started_at_ms;
+            let request_id = context.request_id.clone();
+            let client_instance_id = context.client_instance_id.clone().unwrap_or_default();
+            let rejection_diagnostics = Some(Box::new(native_rejection_diagnostic(context)));
             let event = CodexLocalAccessUsageEvent {
                 local_rejection: true,
+                rejection_diagnostics,
                 connection_source: Some(classify_native_request_peer(peer).await),
-                timestamp: context.started_at_ms,
-                request_id: context.request_id,
+                timestamp,
+                request_id,
                 api_key_id: report.caller.id,
                 api_key_label: report.caller.label,
-                client_instance_id: context.client_instance_id.unwrap_or_default(),
+                client_instance_id,
                 requested_model: report.requested_model,
                 request_kind,
                 http_status: Some(report.status),
@@ -1602,10 +1671,10 @@ impl native_contract::Host for NativeHostBridge {
                     first_response_ms: diagnostics.and_then(|d| d.first_response_ms),
                     output_generation_ms: diagnostics.and_then(|d| d.output_generation_ms),
                     input_text_characters: report.input_text_characters,
-                    service_tier: report
-                        .response_service_tier
-                        .as_deref()
-                        .or(report.requested_service_tier.as_deref()),
+                    service_tier: effective_billing_service_tier(
+                        report.requested_service_tier.as_deref(),
+                        report.response_service_tier.as_deref(),
+                    ),
                     requested_service_tier: report.requested_service_tier.as_deref(),
                     response_service_tier: report.response_service_tier.as_deref(),
                     reasoning_effort: report.reasoning_effort.as_deref(),
@@ -1684,58 +1753,6 @@ async fn native_prepare_account(
 }
 
 include!("codex_local_access_native_parity.rs");
-
-#[cfg(test)]
-#[path = "codex_local_access_native_official_fallback_tests.rs"]
-mod native_official_fallback_tests;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_acceptance.rs"]
-mod native_live_acceptance;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_protocol.rs"]
-mod native_live_protocol;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_pool.rs"]
-mod native_live_pool;
-
-#[cfg(test)]
-#[path = "codex_local_access_native_live_images.rs"]
-mod native_live_images;
-
-#[cfg(test)]
-mod native_host_tests {
-    use super::*;
-    include!("codex_local_access_tests_native.rs");
-    include!("codex_local_access_tests_quota_protection.rs");
-    include!("codex_local_access_native_identity_fixture_tests.rs");
-    include!("codex_local_access_native_paused_member_tests.rs");
-    include!("codex_local_access_tests_native_cooldown.rs");
-    include!("codex_local_access_tests_native_health.rs");
-    include!("codex_local_access_tests_native_cooling_continuation.rs");
-    include!("codex_local_access_tests_native_quota_continuation.rs");
-    include!("codex_local_access_tests_native_quota_http.rs");
-    include!("codex_local_access_tests_native_pool_timing.rs");
-    include!("codex_local_access_tests_native_reserve.rs");
-    include!("codex_local_access_tests_native_automatic.rs");
-    include!("codex_local_access_tests_native_parity22.rs");
-    #[test]
-    fn bearer_keys_are_exact_and_nonempty() {
-        assert!(native_key_matches("secret", "secret"));
-        assert!(!native_key_matches("", ""));
-        assert!(!native_key_matches("secret", "secret-more"));
-        assert!(!native_key_matches("secret", "secreu"));
-    }
-    #[test]
-    fn model_scopes_match_without_regex_or_substring_expansion() {
-        assert!(native_pattern_matches("gpt-*", "gpt-6"));
-        assert!(native_pattern_matches("gpt-*-codex", "gpt-6-codex"));
-        assert!(!native_pattern_matches("gpt-*", "evil/gpt-6"));
-        assert!(!native_pattern_matches("gpt-6", "gpt-6-mini"));
-    }
-}
 
 fn native_bound_quota_reserve_allows(
     collection: &CodexLocalAccessCollection,

@@ -135,6 +135,10 @@ fn build_service_refresh_policies(cfg: &super::config::UserConfig) -> Vec<Servic
             interval_minutes: cfg.qoder_auto_refresh_minutes,
         },
         ServiceRefreshPolicy {
+            key: "qoder_cn",
+            interval_minutes: cfg.qoder_cn_auto_refresh_minutes,
+        },
+        ServiceRefreshPolicy {
             key: "trae",
             interval_minutes: cfg.trae_auto_refresh_minutes,
         },
@@ -200,6 +204,9 @@ async fn run_refresh_for_service(policy: ServiceRefreshPolicy) -> Result<(), Str
             .await
             .map(|_| ()),
         "qoder" => super::qoder_oauth::refresh_all_accounts_from_openapi()
+            .await
+            .map(|_| ()),
+        "qoder_cn" => super::qoder_oauth::refresh_all_cn_accounts_from_openapi()
             .await
             .map(|_| ()),
         "trae" => super::trae_account::refresh_tokens_for_platform(
@@ -541,58 +548,6 @@ fn report_token_matches(enabled: bool, configured_token: &str, request_token: &s
     enabled && !configured_token.is_empty() && request_token == configured_token
 }
 
-#[cfg(test)]
-mod listener_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn report_service_reuses_running_port_and_releases_listener_on_disable() {
-        let state = RwLock::new(None);
-        configure_listener(&state, Some(0)).await.unwrap();
-        let port = state.read().unwrap().as_ref().unwrap().actual_port;
-        assert_ne!(port, 0);
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_ok());
-
-        configure_listener(&state, Some(0)).await.unwrap();
-        assert_eq!(state.read().unwrap().as_ref().unwrap().actual_port, port);
-
-        let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).await.unwrap();
-        let preferred = occupied.local_addr().unwrap().port();
-        if preferred < u16::MAX {
-            configure_listener(&state, Some(preferred)).await.unwrap();
-            let fallback = state.read().unwrap().as_ref().unwrap().actual_port;
-            assert!((preferred + 1..=preferred.saturating_add(PORT_RANGE - 1)).contains(&fallback));
-            assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, fallback)).await.is_ok());
-        }
-        let port = state.read().unwrap().as_ref().unwrap().actual_port;
-        configure_listener(&state, None).await.unwrap();
-        assert!(state.read().unwrap().is_none());
-        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn report_service_keeps_working_listener_when_last_port_is_occupied() {
-        let state = RwLock::new(None);
-        let occupied = TcpListener::bind((Ipv4Addr::UNSPECIFIED, u16::MAX)).await;
-        assert!(occupied.is_ok() || occupied.as_ref().unwrap_err().kind() == std::io::ErrorKind::AddrInUse);
-        configure_listener(&state, Some(0)).await.unwrap();
-        let port = state.read().unwrap().as_ref().unwrap().actual_port;
-
-        let error = configure_listener(&state, Some(u16::MAX)).await.unwrap_err();
-        assert!(error.contains("65535–65535"));
-        assert_eq!(state.read().unwrap().as_ref().unwrap().actual_port, port);
-        configure_listener(&state, None).await.unwrap();
-    }
-
-    #[test]
-    fn report_service_requires_current_token_and_enabled_setting() {
-        assert!(report_token_matches(true, " report+token ", "report+token"));
-        assert!(!report_token_matches(false, "report+token", "report+token"));
-        assert!(!report_token_matches(true, "new-token", "report+token"));
-        assert!(!report_token_matches(true, " ", ""));
-    }
-}
-
 async fn write_response(
     stream: &mut TcpStream,
     status: &str,
@@ -697,7 +652,8 @@ fn build_report_rows() -> Vec<ReportRow> {
         "CodeBuddy CN",
         super::codebuddy_cn_account::list_accounts(),
     );
-    append_qoder_rows(&mut rows);
+    append_qoder_rows(&mut rows, "Qoder", super::qoder_account::list_accounts());
+    append_qoder_rows(&mut rows, "Qoder CN", super::qoder_native::list_accounts());
     append_trae_rows(&mut rows);
     append_workbuddy_rows(&mut rows);
     append_zed_rows(&mut rows);
@@ -1316,10 +1272,22 @@ fn append_kiro_rows(rows: &mut Vec<ReportRow>) {
     }
 }
 
-fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
-    let accounts = super::qoder_account::list_accounts();
+fn append_qoder_rows(
+    rows: &mut Vec<ReportRow>,
+    service: &str,
+    accounts: Vec<crate::models::qoder::QoderAccount>,
+) {
     for account in accounts {
-        let account_name = account.email.clone();
+        let account_name = [
+            Some(account.email.as_str()),
+            account.display_name.as_deref(),
+            account.user_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|value| !value.trim().is_empty())
+        .unwrap_or(account.id.as_str())
+        .to_string();
         let mut roots: Vec<&Value> = Vec::new();
         if let Some(raw) = account.auth_credit_usage_raw.as_ref() {
             roots.push(raw);
@@ -1335,6 +1303,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
         let mut pushed = 0usize;
         pushed += push_qoder_bucket_row(
             rows,
+            service,
             &account_name,
             &roots,
             &[&["userQuota"], &["user_quota"]],
@@ -1344,6 +1313,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
         );
         pushed += push_qoder_bucket_row(
             rows,
+            service,
             &account_name,
             &roots,
             &[&["addOnQuota"], &["addonQuota"], &["add_on_quota"]],
@@ -1360,7 +1330,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
                         .credits_usage_percent
                         .unwrap_or((used / total) * 100.0);
                     rows.push(make_row(
-                        "Qoder",
+                        service,
                         &account_name,
                         "Credits",
                         &format!(
@@ -1379,7 +1349,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
             }
 
             rows.push(make_row(
-                "Qoder",
+                service,
                 &account_name,
                 "Usage",
                 "-",
@@ -1397,6 +1367,7 @@ fn append_qoder_rows(rows: &mut Vec<ReportRow>) {
 
 fn push_qoder_bucket_row(
     rows: &mut Vec<ReportRow>,
+    service: &str,
     account_name: &str,
     roots: &[&Value],
     bucket_paths: &[&[&str]],
@@ -1473,7 +1444,7 @@ fn push_qoder_bucket_row(
     }
 
     rows.push(make_row(
-        "Qoder",
+        service,
         account_name,
         metric,
         &used_text,

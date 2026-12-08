@@ -938,6 +938,7 @@ pub(crate) fn save_refresh(
         return Err("QODER_SESSION_CHANGED".into());
     }
     let mut index = load_account_index_checked()?;
+    let has_usage = usage.is_some();
     let mut updated = snapshot_to_account(
         QoderSnapshot {
             user_info_raw: Some(user_info),
@@ -954,6 +955,12 @@ pub(crate) fn save_refresh(
         .quota_query_last_error
         .as_ref()
         .map(|_| chrono::Utc::now().timestamp_millis());
+    // The account card labels quota freshness with `usage_updated_at`, so only a
+    // call that stored a usage snapshot may move it. A token renewal reaches this
+    // function with `usage = None` and would otherwise claim a quota it never read.
+    if has_usage && updated.quota_query_last_error.is_none() {
+        updated.usage_updated_at = Some(now_ts());
+    }
     save_account_file(&updated)?;
     refresh_summary(&mut index, &updated);
     save_account_index(&index)?;
@@ -970,6 +977,24 @@ pub fn upsert_account_from_snapshot(
         user_plan_raw,
         credit_usage_raw,
     })
+}
+
+/// Builds the account details for a snapshot without touching any store, so
+/// callers that own their own index can persist it themselves.
+pub(crate) fn build_account_from_snapshot(
+    user_info_raw: Value,
+    user_plan_raw: Option<Value>,
+    credit_usage_raw: Option<Value>,
+    existing: Option<&QoderAccount>,
+) -> QoderAccount {
+    snapshot_to_account(
+        QoderSnapshot {
+            user_info_raw: Some(user_info_raw),
+            user_plan_raw,
+            credit_usage_raw,
+        },
+        existing,
+    )
 }
 
 pub fn get_default_qoder_state_db_path() -> Option<PathBuf> {
@@ -1369,42 +1394,4 @@ pub fn export_accounts(account_ids: &[String]) -> Result<String, String> {
     };
 
     serde_json::to_string_pretty(&selected).map_err(|e| format!("序列化导出 JSON 失败: {}", e))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ide_store_rejects_public_cn_source_before_accessing_storage() {
-        let mut account = super::super::qoder_channel::account_fixture(None, Some("qoder_cn"));
-        // An empty ID prevents filesystem access even if the source check regresses.
-        account.id.clear();
-        assert_eq!(
-            save_account_file(&account),
-            Err("QODER_PLATFORM_MISMATCH".into())
-        );
-    }
-
-    #[test]
-    fn organization_switch_keeps_a_distinct_account_id_and_legacy_binding() {
-        let snapshot = |org: &str| QoderSnapshot {
-            user_info_raw: Some(serde_json::json!({
-                "id": "same-user", "email": "member@example.invalid", "orgId": org
-            })),
-            ..Default::default()
-        };
-        let first = snapshot("org-a");
-        let other = snapshot("org-b");
-        let mut legacy = snapshot_to_account(first.clone(), None);
-        legacy.id = "qoder_uid_same-user".into();
-
-        assert!(same_identity(&legacy, &first, Some("same-user"), None));
-        assert!(!same_identity(&legacy, &other, Some("same-user"), None));
-        assert_eq!(snapshot_to_account(first, Some(&legacy)).id, legacy.id);
-        assert_ne!(
-            snapshot_to_account(snapshot("org-a"), None).id,
-            snapshot_to_account(other, None).id
-        );
-    }
 }

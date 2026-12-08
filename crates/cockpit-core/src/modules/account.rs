@@ -186,12 +186,6 @@ fn save_account_index_locked(index: &AccountIndex) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-fn save_account_index(index: &AccountIndex) -> Result<(), String> {
-    let _lock = lock_account_index()?;
-    save_account_index_locked(index)
-}
-
 pub(crate) fn schedule_index_store<T>(store: crate::modules::antigravity_account_index_store::IndexStore<T>)
 where
     T: crate::modules::antigravity_account_index_store::IndexDocument + Send + 'static,
@@ -274,7 +268,11 @@ pub fn load_account(account_id: &str) -> Result<Account, String> {
                         || e.message.contains("valid license")
                 })
                 .unwrap_or(false);
-            if is_spurious {
+            let fallback_failed = account
+                .agy_quota_check
+                .as_ref()
+                .is_some_and(|check| check.error.is_some() && !check.fallback_succeeded);
+            if is_spurious && !fallback_failed {
                 account.quota_error = None;
                 if account.disabled_reason.as_deref() == Some("subscription_required") {
                     account.disabled_reason = None;
@@ -300,15 +298,27 @@ pub fn load_account(account_id: &str) -> Result<Account, String> {
     Ok(account)
 }
 
+pub(crate) fn storage_value(account: &Account) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(account).map_err(|e| format!("序列化账号失败: {}", e))?;
+    if let Some(raw) = account.egress_proxy_url.as_ref() {
+        value
+            .as_object_mut()
+            .ok_or_else(|| "序列化账号失败".to_string())?
+            .insert("egress_proxy_url".into(), serde_json::json!(raw));
+    }
+    Ok(value)
+}
+
 /// 保存账号数据
 pub fn save_account(account: &Account) -> Result<(), String> {
     let accounts_dir = get_accounts_dir()?;
     let account_path = accounts_dir.join(format!("{}.json", account.id));
+    let persisted = storage_value(account)?;
 
     crate::modules::secure_account_storage::write_account_file_preserving_fields(
         &account_path,
         "antigravity",
-        account,
+        &persisted,
         &[(
             "",
             &[
@@ -550,6 +560,7 @@ pub fn upsert_account(
             account.disabled_reason = None;
         }
         account.quota_error = None;
+        account.agy_quota_check = None;
         account.update_last_used();
         account
     } else {
@@ -862,17 +873,6 @@ fn default_auto_switch_groups() -> Vec<AutoSwitchGroupDefinition> {
             ],
         },
         AutoSwitchGroupDefinition {
-            id: "g4_argon".into(),
-            name: "Gemini 4 Argon".into(),
-            models: vec![
-                "gemini-4-argon".into(),
-                "gemini-4-argon-medium".into(),
-                "gemini-4-argon-high".into(),
-                "argon:weekly".into(),
-                "gemini-argon-wtu-weekly".into(),
-            ],
-        },
-        AutoSwitchGroupDefinition {
             id: "claude_45".to_string(),
             name: "Claude".to_string(),
             models: vec![
@@ -1050,12 +1050,7 @@ fn normalize_model_for_group_match(value: &str) -> String {
     {
         return "gemini-4-carbon".into();
     }
-    if normalized.starts_with("gemini-4-argon")
-        || matches!(
-            normalized.as_str(),
-            "argon:weekly" | "gemini-argon-wtu-weekly"
-        )
-    {
+    if normalized.starts_with("gemini-4-argon") {
         return "gemini-4-argon".into();
     }
     if normalized.starts_with("gemini-3.8-flash") {
@@ -1150,6 +1145,18 @@ fn reported_auto_switch_groups(
         .collect()
 }
 
+fn account_with_effective_quota_now(account: &Account) -> Account {
+    if account.disabled {
+        return account.clone();
+    }
+    let Some(quota) = account.quota.as_ref() else {
+        return account.clone();
+    };
+    let mut effective = account.clone();
+    effective.quota = Some(quota.effective_now());
+    effective
+}
+
 fn evaluate_auto_switch_trigger(
     account: &Account,
     threshold: i32,
@@ -1179,6 +1186,9 @@ fn evaluate_auto_switch_trigger(
             hit_groups: Vec::new(),
         });
     }
+
+    let effective_account = account_with_effective_quota_now(account);
+    let account = &effective_account;
 
     let Some(quota) = account.quota.as_ref() else {
         return None;
@@ -1232,6 +1242,9 @@ fn can_be_auto_switch_candidate(
         return false;
     }
 
+    let effective_account = account_with_effective_quota_now(account);
+    let account = &effective_account;
+
     let Some(quota) = account.quota.as_ref() else {
         return false;
     };
@@ -1266,7 +1279,8 @@ fn can_be_quota_alert_candidate(account: &Account, current_id: &str) -> bool {
 }
 
 fn average_quota_percentage(account: &Account) -> f64 {
-    let Some(quota) = account.quota.as_ref() else {
+    let effective_account = account_with_effective_quota_now(account);
+    let Some(quota) = effective_account.quota.as_ref() else {
         return 0.0;
     };
     if quota.models.is_empty() {
@@ -1327,8 +1341,8 @@ pub(crate) fn pick_quota_alert_recommendation(
 ) -> Option<Account> {
     let mut candidates: Vec<Account> = accounts
         .iter()
+        .map(account_with_effective_quota_now)
         .filter(|a| can_be_quota_alert_candidate(a, current_id))
-        .cloned()
         .collect();
 
     if candidates.is_empty() {
@@ -1473,7 +1487,10 @@ pub fn run_quota_alert_if_needed() -> Result<Option<QuotaAlertPayload>, String> 
         None => return Ok(None),
     };
 
-    let accounts = list_accounts()?;
+    let accounts: Vec<Account> = list_accounts()?
+        .into_iter()
+        .map(|account| account_with_effective_quota_now(&account))
+        .collect();
     let current = match accounts.iter().find(|a| a.id == current_id) {
         Some(acc) => acc,
         None => return Ok(None),
@@ -1554,7 +1571,10 @@ async fn run_auto_switch_if_needed_inner() -> Result<Option<Account>, String> {
         None => return Ok(None),
     };
 
-    let accounts = list_accounts()?;
+    let accounts: Vec<Account> = list_accounts()?
+        .into_iter()
+        .map(|account| account_with_effective_quota_now(&account))
+        .collect();
     let monitored_account_ids = resolve_monitored_auto_switch_account_ids(
         &account_scope_mode,
         &cfg.auto_switch_selected_account_ids,
@@ -1758,7 +1778,8 @@ pub async fn fetch_quota_with_fresh_token(
     let token = match oauth::ensure_fresh_token(&account.token).await {
         Ok(t) => t,
         Err(e) => {
-            if e.contains("invalid_grant") {
+            let invalid_grant = is_antigravity_invalid_grant_refresh_error(&e);
+            if invalid_grant {
                 account.disabled = true;
                 account.disabled_at = Some(chrono::Utc::now().timestamp());
                 account.disabled_reason = Some(format!("invalid_grant: {}", e));
@@ -1767,7 +1788,7 @@ pub async fn fetch_quota_with_fresh_token(
             account.quota_error = Some(QuotaErrorInfo {
                 code: None,
                 message: format!("OAuth error: {}", e),
-                reason: if e.contains("invalid_grant") {
+                reason: if invalid_grant {
                     Some("invalid_grant".to_string())
                 } else {
                     None
@@ -2241,12 +2262,62 @@ pub async fn switch_account_local_no_restart(account_id: &str) -> Result<Account
     Ok(account)
 }
 
+fn antigravity_refresh_error_body(error: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(error.strip_prefix("刷新失败: ")?).ok()
+}
+
+fn is_antigravity_invalid_grant_refresh_error(error: &str) -> bool {
+    error.contains("error_code=invalid_grant")
+        || antigravity_refresh_error_body(error)
+            .and_then(|body| body.get("error")?.as_str().map(str::to_owned))
+            .as_deref()
+            == Some("invalid_grant")
+}
+
+fn is_transient_antigravity_refresh_error(error: &str) -> bool {
+    if modules::oauth::is_transient_refresh_transport_error(error)
+        || (modules::oauth::is_transient_http_error(error)
+            && !is_antigravity_invalid_grant_refresh_error(error))
+    {
+        return true;
+    }
+    if let Some(payload) = antigravity_refresh_error_body(error) {
+        if let Some(code) = payload.get("error").and_then(|value| value.as_str()) {
+            return matches!(
+                code,
+                "temporarily_unavailable" | "server_error" | "rate_limit_exceeded"
+            );
+        }
+        return payload
+            .pointer("/error/code")
+            .and_then(|value| value.as_u64())
+            .is_some_and(|status| matches!(status, 408 | 429 | 500..=599));
+    }
+
+    error.starts_with("刷新请求失败:")
+        || error.starts_with("刷新数据解析失败: error decoding response body")
+}
+
 /// 准备账号注入：确保 Token 新鲜并落盘
 pub async fn prepare_account_for_injection(account_id: &str) -> Result<Account, String> {
     let mut account = load_account(account_id)?;
-    let fresh_token = modules::oauth::ensure_fresh_token(&account.token)
-        .await
-        .map_err(|e| format!("Token 刷新失败: {}", e))?;
+    let fresh_token = match modules::oauth::ensure_fresh_token(&account.token).await {
+        Ok(token) => token,
+        Err(error) if is_transient_antigravity_refresh_error(&error) => {
+            let current = load_account(account_id)?;
+            if !current.token.access_token.trim().is_empty()
+                && current.token.expiry_timestamp > chrono::Utc::now().timestamp() + 30
+                && !current.disabled
+            {
+                modules::logger::log_warn(
+                    "[Account] 提前续期暂时失败，继续使用仍有效的 access_token",
+                );
+                return Ok(current);
+            }
+            return Err(format!("Token 刷新失败: {}", error));
+        }
+        Err(error) => return Err(format!("Token 刷新失败: {}", error)),
+    };
     if fresh_token.access_token != account.token.access_token {
         modules::logger::log_info("[Account] Token 已刷新");
         account.token = fresh_token.clone();
@@ -2382,7 +2453,10 @@ mod tests {
             last_used: old_account.last_used,
         });
         index.current_account_id = Some(legacy_id.clone());
-        save_account_index(&index).expect("save legacy index");
+        {
+            let _lock = lock_account_index().expect("lock legacy index");
+            save_account_index_locked(&index).expect("save legacy index");
+        }
 
         // 模拟分组中关联了该旧 UUID
         let data_dir = get_data_dir().unwrap();
@@ -2437,6 +2511,40 @@ mod tests {
         assert_eq!(group_account_ids.len(), 1);
         assert_eq!(group_account_ids[0].as_str(), Some(legacy_id.as_str()));
     }
+
+    #[test]
+    fn account_serialization_omits_legacy_egress_url_while_storage_preserves_it() {
+        let _lock = TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _guard = TestEnvGuard::new("antigravity-core-egress-redaction-test");
+
+        let token = TokenData::new(
+            "access-token".to_string(),
+            "refresh-token".to_string(),
+            3600,
+            Some("core.redaction@example.com".to_string()),
+            None,
+            None,
+        );
+        let mut account = Account::new(
+            "core-redaction".to_string(),
+            "core.redaction@example.com".to_string(),
+            token,
+        );
+        account.egress_proxy_url = Some("http://user:TOPSECRET@127.0.0.1:8080".to_string());
+
+        let public = serde_json::to_string(&account).unwrap();
+        assert!(!public.contains("TOPSECRET"));
+        assert!(!public.contains("egress_proxy_url"));
+
+        save_account(&account).unwrap();
+        let reloaded = load_account(&account.id).unwrap();
+        assert_eq!(
+            reloaded.egress_proxy_url.as_deref(),
+            Some("http://user:TOPSECRET@127.0.0.1:8080")
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2462,7 +2570,7 @@ mod new_antigravity_model_tests {
             &reported,
         );
         assert!(explicit.iter().any(|group| group.id == "g4_carbon"));
-        assert!(explicit.iter().any(|group| group.id == "g4_argon"));
+        assert!(!explicit.iter().any(|group| group.id == "g4_argon"));
     }
 
     #[test]
@@ -2475,8 +2583,7 @@ mod new_antigravity_model_tests {
             normalize_model_for_group_match("gemini-4-carbon-high"),
             "gemini-4-carbon"
         );
-        let argon = groups.iter().find(|group| group.id == "g4_argon").unwrap();
-        assert!(argon.models.contains(&"gemini-4-argon-high".into()));
+        assert!(!groups.iter().any(|group| group.id == "g4_argon"));
         assert_eq!(
             normalize_model_for_group_match("gemini-4-argon-high"),
             "gemini-4-argon"

@@ -1,6 +1,7 @@
 use super::*;
 use crate::modules::codex_native_api::{contract::*, identity::IdentityStore, Options};
 use axum::{
+    extract::ws::WebSocketUpgrade,
     http::{HeaderValue, StatusCode},
     response::IntoResponse,
     routing::get,
@@ -125,7 +126,8 @@ async fn endpoint(state: Arc<Upstream>, headers: HeaderMap, ws: WebSocketUpgrade
                 json!({"type":"error","error":{"code":"queue_full","message":"Synthetic capacity rejection"}})
             }
             Behavior::CreatedThenOverload | Behavior::OutputThenOverload => {
-                socket.send(Message::Text(json!({"type":"response.created","response":{"id":"active"}}).to_string().into())).await.unwrap();
+                let created = crate::modules::codex_native_api::bootstrap::created_with_zero_tool_usage();
+                socket.send(Message::Text(created.to_string().into())).await.unwrap();
                 if matches!(state.behavior, Behavior::OutputThenOverload) {
                     socket.send(Message::Text(json!({"type":"response.output_text.delta","delta":"hello"}).to_string().into())).await.unwrap();
                 }
@@ -304,7 +306,10 @@ struct RetryHost {
     capacity: Arc<tokio::sync::Semaphore>,
     refreshable: AtomicBool,
     refresh_fails: AtomicBool,
+    owner_quota_exhausted: AtomicBool,
+    owner_quota_rejections: AtomicUsize,
     passthrough: AtomicBool,
+    reasoning_budgets: Mutex<Vec<Option<super::super::execution::Execution>>>,
 }
 
 impl Host for RetryHost {
@@ -330,8 +335,15 @@ impl Host for RetryHost {
                     "Fixture refresh rejected",
                 ));
             }
+            let owner_quota_exhausted = self.owner_quota_exhausted.load(Ordering::Acquire);
+            if owner_quota_exhausted && request.preferred_account_id.as_deref() == Some("a") {
+                self.owner_quota_rejections.fetch_add(1, Ordering::Relaxed);
+                let mut error = ServiceError::new(429, "usage_limit_reached", "Fixture owner quota exhausted");
+                error.owner_quota = Some(OwnerQuotaRejection { wait: None, binding_unavailable: false });
+                return Err(error);
+            }
             let account = request.preferred_account_id.as_deref().unwrap_or_else(|| {
-                if request.excluded_account_ids.iter().any(|id| id == "a") {
+                if owner_quota_exhausted || request.excluded_account_ids.iter().any(|id| id == "a") {
                     "b"
                 } else {
                     "a"
@@ -390,6 +402,22 @@ impl Host for RetryHost {
             })
         })
     }
+
+    fn route_for_rebuild<'a>(
+        &'a self,
+        caller: &'a Caller,
+        request: RouteRequest,
+    ) -> BoxFuture<'a, Result<Route, ServiceError>> {
+        if self.owner_quota_exhausted.load(Ordering::Acquire)
+            && request.preferred_account_id.as_deref() == Some("a")
+        {
+            self.selections.lock().unwrap().push(request);
+            return Box::pin(async {
+                Err(ServiceError::new(503, "account_cooling", "Fixture verified rebuild can switch"))
+            });
+        }
+        self.route(caller, request)
+    }
     fn models<'a>(&'a self, _: &'a Caller) -> BoxFuture<'a, Result<Value, ServiceError>> {
         Box::pin(async { Ok(json!({})) })
     }
@@ -398,6 +426,15 @@ impl Host for RetryHost {
     }
     fn execution_policy(&self) -> BoxFuture<'_, Result<ExecutionPolicy, ServiceError>> {
         Box::pin(async { Ok(self.policy.clone()) })
+    }
+    fn reasoning_ceiling<'a>(
+        &'a self,
+        _: &'a Caller,
+    ) -> BoxFuture<'a, Result<Option<crate::models::codex_local_access::CodexReasoningLevel>, ServiceError>> {
+        Box::pin(async move {
+            self.reasoning_budgets.lock().unwrap().push(super::super::execution::current());
+            Ok(None)
+        })
     }
     fn route_failed<'a>(
         &'a self,
@@ -519,7 +556,10 @@ impl Fixture {
             capacity: Arc::new(tokio::sync::Semaphore::new(1)),
             refreshable: AtomicBool::new(true),
             refresh_fails: AtomicBool::new(false),
+            owner_quota_exhausted: AtomicBool::new(false),
+            owner_quota_rejections: AtomicUsize::new(0),
             passthrough: AtomicBool::new(true),
+            reasoning_budgets: Mutex::new(Vec::new()),
         });
         let path = std::env::temp_dir().join(format!("native-ws-retry-{}", uuid::Uuid::now_v7()));
         let handle = crate::modules::codex_native_api::start(
@@ -645,7 +685,11 @@ async fn reused_websocket_turn_is_probed_before_output_and_retains_opaque_owner(
                 "turn {turn}: {event}"
             );
         }
-        assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), if permanent { 4 } else { 2 });
+        // Only the first overload backoff fits within the fixture's two-second deadline.
+        assert_eq!(
+            fixture.first.attempts.load(Ordering::SeqCst),
+            if permanent { 3 } else { 2 }
+        );
         assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
         socket.close(None).await.unwrap();
         fixture.finish().await;
@@ -988,11 +1032,38 @@ mod quota_gate_tests;
 use quota_gate_tests::quota_gate_events;
 
 #[tokio::test]
+async fn websocket_rejected_upgrade_gives_http_fallback_a_new_opening_budget() {
+    let fixture = Fixture::start(
+        Behavior::Handshake(426),
+        ExecutionPolicy {
+            open_timeout: Duration::from_secs(1),
+            status_retries: 0,
+            ..policy()
+        },
+        false,
+    )
+    .await;
+    let events = fixture.request(request(), 2).await;
+    assert_eq!(events[1]["type"], "response.completed", "{events:?}");
+    assert_eq!(fixture.first.handshakes.lock().unwrap().len(), 1);
+    assert_eq!(fixture.first.requests.lock().unwrap().len(), 1);
+    {
+        let budgets = fixture.host.reasoning_budgets.lock().unwrap();
+        assert_eq!(budgets.len(), 2);
+        let socket = budgets[0].as_ref().expect("WebSocket opening budget");
+        let http = budgets[1].as_ref().expect("HTTP fallback opening budget");
+        assert!(http.open_deadline > socket.open_deadline);
+        assert_eq!(http.total_deadline, socket.total_deadline);
+    }
+    fixture.finish().await;
+}
+
+#[tokio::test]
 async fn websocket_single_account_capacity_reselects_owner_and_releases_permit() {
     for delayed in [false, true] {
         let fixture = Fixture::start(
             Behavior::FirstCapacityThenComplete { delayed },
-            ExecutionPolicy { credential_retries: 1, status_retries: 0, bootstrap_retries: 0, ..policy() },
+            ExecutionPolicy { credential_retries: 1, status_retries: 0, bootstrap_retries: 0, open_timeout: Duration::from_secs(1), ..policy() },
             false,
         ).await;
         let events = fixture.request(request(), if delayed { 2 } else { 1 }).await;
@@ -1004,6 +1075,14 @@ async fn websocket_single_account_capacity_reselects_owner_and_releases_permit()
         let sent = fixture.first.requests.lock().unwrap().clone();
         assert_eq!(sent[0].1, sent[1].1);
         assert_eq!(sent[0].0["session-id"], sent[1].0["session-id"]);
+        {
+            let budgets = fixture.host.reasoning_budgets.lock().unwrap();
+            assert_eq!(budgets.len(), 2);
+            let first = budgets[0].as_ref().expect("first opening budget");
+            let retry = budgets[1].as_ref().expect("retry opening budget");
+            assert!(retry.open_deadline > first.open_deadline);
+            assert_eq!(retry.total_deadline, first.total_deadline);
+        }
         fixture.finish().await;
     }
 }
@@ -1037,5 +1116,28 @@ async fn websocket_new_capacity_code_keeps_failover_and_stops_after_backup_tool_
     assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.host.selections.lock().unwrap().len(), 2);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn websocket_connect_failures_stop_at_network_recovery_cap() {
+    let fixture = Fixture::start(
+        Behavior::DropHandshakeAfterRequest,
+        ExecutionPolicy {
+            send_retries: 5,
+            credential_retries: 5,
+            network_recovery_max_failures: 2,
+            network_recovery_timeout: Duration::from_secs(3),
+            ..policy()
+        },
+        false,
+    )
+    .await;
+    let events = fixture.request(request(), 1).await;
+    assert_eq!(events[0]["status"], 504, "{events:?}");
+    assert_eq!(events[0]["error"]["code"], "network_recovery_exhausted");
+    assert!(events[0]["error"].get("retryable").is_none());
+    assert_eq!(fixture.first.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(fixture.second.attempts.load(Ordering::SeqCst), 0);
     fixture.finish().await;
 }

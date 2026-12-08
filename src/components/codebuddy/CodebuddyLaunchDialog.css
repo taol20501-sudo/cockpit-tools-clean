@@ -2,56 +2,61 @@
   flex: 1 1 0;
 }
 
-.codebuddy-launch-command,
-.codebuddy-launch-install-actions,
-.codebuddy-launch-status {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .codebuddy-launch-cli-fields {
   margin-top: 14px;
 }
 
-.codebuddy-launch-dialog .btn.icon-only {
-  flex: 0 0 34px;
-  padding: 0;
+.codebuddy-launch-inject {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
-.codebuddy-launch-install,
-.codebuddy-launch-status {
-  margin: 14px 0 0;
-  color: var(--text-secondary);
+.codebuddy-launch-inject .client-launch-hint {
+  margin: 0 0 4px;
   font-size: 12px;
+  line-height: 1.5;
+  color: var(--text-secondary);
 }
 
-.codebuddy-launch-install {
-  display: grid;
+.codebuddy-launch-inject .codebuddy-inject-target {
+  width: 100%;
+  justify-content: center;
+  display: inline-flex;
+  align-items: center;
   gap: 8px;
-  padding-top: 12px;
-  border-top: 1px solid var(--border-light);
+  /* 与模式切换 tab 的 13px 对齐：同一弹窗里的相邻操作控件不该有 1px 字号差。 */
+  font-size: 13px;
 }
 
-.codebuddy-launch-install > .btn {
-  justify-self: start;
+.codebuddy-inject-confirm {
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+  /* body 没有设 font-size，这块原本继承浏览器默认的 16px，
+     是弹窗里唯一一处 16px（其余都在 12–14px），所以整块显得突兀。 */
+  font-size: 13px;
 }
 
-.codebuddy-launch-command {
-  justify-content: space-between;
-  padding: 4px 4px 4px 10px;
-  border: 1px solid var(--border-light);
-  border-radius: var(--radius-sm);
-  background: var(--bg-tertiary);
+.codebuddy-inject-confirm strong {
+  font-size: 13px;
+  font-weight: 600;
 }
 
-.codebuddy-launch-command code {
-  min-width: 0;
-  font-family: var(--font-mono);
-  overflow-wrap: anywhere;
-  user-select: text;
+.codebuddy-inject-confirm .btn {
+  font-size: 13px;
 }
 
-.codebuddy-launch-install-actions {
+.codebuddy-inject-confirm p {
+  margin: 6px 0 12px;
+  color: var(--text-secondary);
+}
+
+.codebuddy-inject-confirm-actions {
+  display: flex;
   flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
 }

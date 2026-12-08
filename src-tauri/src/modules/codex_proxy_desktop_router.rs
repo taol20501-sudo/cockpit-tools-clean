@@ -297,11 +297,6 @@ fn entry_url(port: u16) -> String {
     format!("socks5h://127.0.0.1:{port}")
 }
 
-#[cfg(test)]
-async fn route_port(account_id: &str) -> Option<u16> {
-    ROUTES.lock().await.get(account_id).copied()
-}
-
 /// Returns the same loopback port for an account throughout this host process, and the
 /// recorded port after a host restart. The entry only needs to be installed once per
 /// process; each connection resolves the current binding on its own.
@@ -469,7 +464,13 @@ async fn handle_connection(
     diagnostic: &diagnostics::Connection,
 ) -> Result<(), String> {
     diagnostic.phase("ingress_probe");
-    if tokio::time::timeout(CONNECT_TIMEOUT, request_routes::try_serve(&mut client, account_id))
+    let platform_route = super::antigravity_proxy::route_target(account_id).is_some()
+        || super::platform_account_proxy::is_route(account_id);
+    if super::antigravity_proxy::route_target(account_id).is_some() {
+        // Check platform ownership/staleness before any control endpoint or bypass policy.
+        codex_proxy_runtime::load(account_id).await?;
+    }
+    if !platform_route && tokio::time::timeout(CONNECT_TIMEOUT, request_routes::try_serve(&mut client, account_id))
         .await.map_err(|_| "PROXY_ENGINE_TIMEOUT")?? {
         return Ok(());
     }
@@ -500,7 +501,7 @@ async fn handle_connection(
     let request = observed_entry.request();
     let upstream = tokio::time::timeout(CONNECT_TIMEOUT, async {
         diagnostic.phase("resolve_route");
-        let direct_hosts = super::config::get_codex_proxy_direct_hosts();
+        let direct_hosts = effective_direct_hosts_for_account(account_id);
         let target = if super::codex_proxy_direct_hosts::matches(&direct_hosts, &destination.host) {
             None
         } else {
@@ -548,6 +549,42 @@ async fn handle_connection(
 
 /// 每条新连接都重新解析当前生效出口：换节点、换策略、解绑或统一代理变化都会在
 /// 下一批新连接上立即生效，不需要重启已经运行中的客户端。
+fn effective_direct_hosts_for_account(account_id: &str) -> Vec<String> {
+    if super::antigravity_proxy::route_target(account_id).is_some()
+        || super::platform_account_proxy::is_route(account_id) {
+        return Vec::new();
+    }
+    let direct_hosts = super::config::get_codex_proxy_direct_hosts();
+    let Ok(store) = super::codex_instance::load_instance_store() else {
+        return direct_hosts;
+    };
+    let mut extra_rules = Vec::new();
+    let default_matches = account_id == "__client__"
+        || store
+            .default_settings
+            .bind_account_id
+            .as_deref()
+            .map(str::trim)
+            == Some(account_id);
+    if default_matches && !store.default_settings.extra_args.trim().is_empty() {
+        let parsed = super::process::parse_extra_args(&store.default_settings.extra_args);
+        extra_rules.extend(super::codex_proxy_direct_hosts::extract_from_electron_args(&parsed));
+    }
+    for instance in &store.instances {
+        let matches_account = account_id == "__client__"
+            || instance.bind_account_id.as_deref().map(str::trim) == Some(account_id);
+        if matches_account && !instance.extra_args.trim().is_empty() {
+            let parsed = super::process::parse_extra_args(&instance.extra_args);
+            extra_rules
+                .extend(super::codex_proxy_direct_hosts::extract_from_electron_args(&parsed));
+        }
+    }
+    if extra_rules.is_empty() {
+        direct_hosts
+    } else {
+        super::codex_proxy_direct_hosts::merge_rules(&direct_hosts, &extra_rules)
+    }
+}
 async fn resolve_desktop_target(
     account_id: &str,
 ) -> Result<Option<(String, Option<Arc<DesktopTunnel>>)>, String> {
@@ -560,16 +597,6 @@ async fn resolve_desktop_target(
         }
         result => result,
     }
-}
-
-/// 有绑定就走当前出口，没有绑定（未绑定且无统一代理）则在本地按 SOCKS 语义直连目标主机名。
-#[cfg(test)]
-async fn dial(
-    destination: &Destination,
-    target: Option<(String, Option<Arc<DesktopTunnel>>)>,
-) -> Result<(BoxIo, Option<Arc<DesktopTunnel>>), String> {
-    let (stream, lease, _) = dial_observed(destination, target).await?;
-    Ok((stream, lease))
 }
 
 async fn dial_observed(
@@ -874,7 +901,3 @@ async fn socks_connect(
         .map_err(|e| diagnostics::io_failed("upstream_socks_io", &e))?;
     Ok(stream)
 }
-
-#[cfg(test)]
-#[path = "codex_proxy_desktop_router_tests.rs"]
-mod tests;

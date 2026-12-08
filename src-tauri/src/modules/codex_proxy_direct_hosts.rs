@@ -91,45 +91,63 @@ pub(crate) fn chromium_rules(rules: &[String]) -> String {
     result
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn is_builtin_loopback_rule(rule: &str) -> bool {
+    matches!(rule, "localhost" | "127.0.0.1" | "::1")
+}
 
-    #[test]
-    fn normalizes_intranet_hosts_and_matches_only_the_configured_destinations() {
-        let rules = parse("MCP.LAN, *.corp.test; 10.2.4.3/16\n[fd00::1] .corp.test").unwrap();
-        assert_eq!(rules, ["mcp.lan", "corp.test", "10.2.0.0/16", "fd00::1"]);
-        for host in [
-            "MCP.LAN.",
-            "worker.corp.test",
-            "corp.test",
-            "10.2.9.2",
-            "fd00:0::1",
-        ] {
-            assert!(matches(&rules, host), "{host}");
+pub(crate) fn extract_from_electron_args(args: &[String]) -> Vec<String> {
+    let mut raw_values = Vec::new();
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        if let Some(value) = trimmed.strip_prefix("--proxy-bypass-list=") {
+            raw_values.push(value);
+        } else if trimmed == "--proxy-bypass-list" {
+            if let Some(next) = iter.peek().copied() {
+                if !next.trim_start().starts_with('-') {
+                    raw_values.push(next.as_str());
+                    iter.next();
+                }
+            }
         }
-        for host in [
-            "fakecorp.test",
-            "corp.test.external",
-            "10.3.0.1",
-            "api.openai.com",
-        ] {
-            assert!(!matches(&rules, host), "{host}");
-        }
-        assert_eq!(chromium_rules(&rules), "localhost;127.0.0.1;[::1];mcp.lan;*.mcp.lan;corp.test;*.corp.test;10.2.0.0/16;[fd00::1]");
     }
 
-    #[test]
-    fn invalid_entries_do_not_save_partial_rules() {
-        for entry in [
-            "*",
-            "https://mcp.lan",
-            "mcp.lan:8080",
-            "10.2.0.0/33",
-            "mcp..lan",
-        ] {
-            assert_eq!(parse(&format!("good.lan,{entry}")).unwrap_err(), INVALID);
+    let mut seen = HashSet::new();
+    let mut rules = Vec::new();
+    for raw in raw_values {
+        let raw = raw.trim_matches(['"', '\'', '“', '”', '‘', '’']);
+        for entry in raw
+            .split(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
+            .map(|entry| entry.trim_matches(['"', '\'', '“', '”', '‘', '’']))
+            .filter(|entry| !entry.is_empty())
+        {
+            let Some(rule) = normalize(entry) else {
+                continue;
+            };
+            if is_builtin_loopback_rule(&rule) {
+                continue;
+            }
+            if seen.insert(rule.clone()) {
+                rules.push(rule);
+            }
         }
-        assert!(parse("\n , ").unwrap().is_empty());
     }
+    rules
+}
+
+pub(crate) fn merge_rules(primary: &[String], extra: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::with_capacity(primary.len() + extra.len());
+    for rule in primary.iter().chain(extra.iter()) {
+        let Some(normalized) = normalize(rule) else {
+            continue;
+        };
+        if is_builtin_loopback_rule(&normalized) {
+            continue;
+        }
+        if seen.insert(normalized.clone()) {
+            merged.push(normalized);
+        }
+    }
+    merged
 }

@@ -1,3 +1,5 @@
+import type { AntigravityAutoSwitchFamilyConfig } from '../components/AntigravityAutoSwitchFamilySettings';
+import { readAntigravityDesktopSettings, type AntigravityDesktopSettings } from '../components/antigravity/AntigravityDesktopSettings';
 import {
   hasActiveWakeupQuotaReset,
   loadAntigravityWakeupState,
@@ -21,6 +23,8 @@ import {
   type CodexAccountGroup,
 } from '../services/codexAccountGroupService';
 import { usePlatformRuntimeSupport } from '../hooks/usePlatformRuntimeSupport';
+import { useAntigravityQuotaCapsuleSyncStatus } from '../hooks/useAntigravityQuotaCapsuleSyncStatus';
+import { useAntigravityRuntimeTarget } from '../hooks/useAntigravityRuntimeTarget';
 import { usePlatformLayoutStore } from '../stores/usePlatformLayoutStore';
 import { useSideNavLayoutStore } from '../stores/useSideNavLayoutStore';
 import {
@@ -61,6 +65,7 @@ import {
   type CurrentAccountRefreshPlatform,
   CURRENT_ACCOUNT_REFRESH_PREFERENCES_CHANGED_EVENT,
   loadCurrentAccountRefreshMinutesMap,
+  resolveCurrentAccountRefreshDescription,
   saveCurrentAccountRefreshMinutesMap,
   loadAccountRefreshOverrides,
   setAccountRefreshMinutes,
@@ -79,6 +84,7 @@ import { useWorkbuddyAccountStore } from '../stores/useWorkbuddyAccountStore';
 import { useMinimaxCodeAccountStore } from '../stores/useMinimaxCodeAccountStore';
 import { useQoderAccountStore } from '../stores/useQoderAccountStore';
 import { useZcodeAccountStore } from '../stores/useZcodeAccountStore';
+import { useT3codeAccountStore } from '../stores/useT3codeAccountStore';
 import { useTraeAccountStore } from '../stores/useTraeAccountStore';
 import { useZedAccountStore } from '../stores/useZedAccountStore';
 import { getGitHubCopilotAccountDisplayEmail } from '../types/githubCopilot';
@@ -92,6 +98,7 @@ import { getWorkbuddyAccountDisplayEmail } from '../types/workbuddy';
 import { getMinimaxCodeAccountDisplayEmail } from '../types/minimaxCode';
 import { getQoderAccountDisplayEmail } from '../types/qoder';
 import { getZcodeAccountDisplayEmail } from '../types/zcode';
+import { getT3codeAccountDisplayEmail } from '../types/t3code';
 import {
   getTraeAccountDisplayEmail,
   getTraeAccountPlatformId,
@@ -118,9 +125,6 @@ interface NetworkConfig {
   report_actual_port: number | null;
   report_default_port: number;
   report_token: string;
-  global_proxy_enabled: boolean;
-  global_proxy_url: string;
-  global_proxy_no_proxy: string;
 }
 
 interface DiagnosticsConfig {
@@ -139,7 +143,7 @@ interface GrokCliStatus {
 }
 
 /** 通用配置类型 */
-interface GeneralConfig {
+interface GeneralConfig extends AntigravityDesktopSettings {
   language: string;
   default_terminal: string;
   theme: string;
@@ -202,6 +206,8 @@ interface GeneralConfig {
   codebuddy_cn_share_sessions_on_switch: boolean;
   qoder_app_path: string;
   zcode_app_path: string;
+  t3code_app_path: string;
+  t3code_app_ui_injection_enabled?: boolean;
   trae_app_path: string;
   trae_solo_app_path: string;
   trae_cn_app_path: string;
@@ -216,6 +222,7 @@ interface GeneralConfig {
   trae_solo_cn_app_scan_roots: string;
   workbuddy_app_path: string;
   workbuddy_share_sessions_on_switch: boolean;
+  workbuddy_ai_share_sessions_on_switch: boolean;
   minimax_code_app_path: string;
   zed_app_path: string;
   codebuddy_auto_refresh_minutes: number;
@@ -223,7 +230,9 @@ interface GeneralConfig {
   workbuddy_auto_refresh_minutes: number;
   minimax_code_auto_refresh_minutes: number;
   qoder_auto_refresh_minutes: number;
+  qoder_cn_auto_refresh_minutes: number;
   zcode_auto_refresh_minutes: number;
+  t3code_auto_refresh_minutes: number;
   trae_auto_refresh_minutes: number;
   trae_solo_auto_refresh_minutes: number;
   trae_cn_auto_refresh_minutes: number;
@@ -235,6 +244,8 @@ interface GeneralConfig {
   codebuddy_cn_quota_alert_threshold: number;
   qoder_quota_alert_enabled: boolean;
   qoder_quota_alert_threshold: number;
+  qoder_cn_quota_alert_enabled: boolean;
+  qoder_cn_quota_alert_threshold: number;
   trae_quota_alert_enabled: boolean;
   trae_quota_alert_threshold: number;
   trae_solo_quota_alert_enabled: boolean;
@@ -263,6 +274,10 @@ interface GeneralConfig {
   codex_hide_relay_quota?: boolean;
   top_right_ad_visible?: boolean;
   antigravity_dual_switch_no_restart_enabled: boolean;
+  auto_switch_claude_enabled?: boolean;
+  auto_switch_claude_threshold?: number | null;
+  auto_switch_antigravity_enabled?: boolean;
+  auto_switch_antigravity_threshold?: number | null;
   auto_switch_enabled: boolean;
   auto_switch_threshold: number;
   auto_switch_window_thresholds_enabled?: boolean;
@@ -311,7 +326,9 @@ type AppPathTarget =
   | 'codebuddy'
   | 'codebuddy_cn'
   | 'qoder'
+  | 'qoder_cn'
   | 'zcode'
+  | 't3code'
   | 'trae'
   | 'trae_solo'
   | 'trae_cn'
@@ -344,6 +361,7 @@ export type MenuBarQuotaPlatform = PlatformId | "claude_cli";
 const FALLBACK_PLATFORM_SETTINGS_ORDER: Record<PlatformId, number> = {
   antigravity: 0,
   antigravity_ide: 1,
+  gemini_desktop: 24,
   codex: 2,
   codex_api_service: 3,
   claude_manager: 4,
@@ -355,7 +373,10 @@ const FALLBACK_PLATFORM_SETTINGS_ORDER: Record<PlatformId, number> = {
   codebuddy: 10,
   codebuddy_cn: 11,
   qoder: 12,
+  // Fractional so the CN section sits right after Qoder without renumbering.
+  qoder_cn: 12.5,
   zcode: 13,
+  t3code: 23,
   trae: 14,
   trae_solo: 15,
   trae_cn: 16,
@@ -542,6 +563,7 @@ export function useSettingsPageController() {
     { value: 'codebuddy_cn', label: 'CodeBuddy CN' },
     { value: 'qoder', label: 'Qoder' },
     { value: 'zcode', label: 'ZCode' },
+    { value: 't3code', label: 'T3 Code' },
     { value: 'trae', label: 'Trae' },
     { value: 'trae_solo', label: t('nav.traeSolo') },
     { value: 'trae_cn', label: 'Trae CN' },
@@ -628,14 +650,16 @@ export function useSettingsPageController() {
   const [codebuddyShareSessionsOnSwitch, setCodebuddyShareSessionsOnSwitch] = useState(false);
   const [codebuddyCnAppPath, setCodebuddyCnAppPath] = useState('');
   const [codebuddyCnShareSessionsOnSwitch, setCodebuddyCnShareSessionsOnSwitch] = useState(false);
-  const [qoderAppPath, setQoderAppPath] = useState('');
   const [zcodeAppPath, setZcodeAppPath] = useState('');
+  const [t3codeAppPath, setT3codeAppPath] = useState('');
+  const [t3codeAppUiInjectionEnabled, setT3codeAppUiInjectionEnabled] = useState(true);
   const [traeAppPath, setTraeAppPath] = useState('');
   const [traeSoloAppPath, setTraeSoloAppPath] = useState('');
   const [traeCnAppPath, setTraeCnAppPath] = useState('');
   const [traeSoloCnAppPath, setTraeSoloCnAppPath] = useState('');
   const [workbuddyAppPath, setWorkbuddyAppPath] = useState('');
   const [workbuddyShareSessionsOnSwitch, setWorkbuddyShareSessionsOnSwitch] = useState(false);
+  const [workbuddyAiShareSessionsOnSwitch, setWorkbuddyAiShareSessionsOnSwitch] = useState(true);
   const [minimaxCodeAppPath, setMinimaxCodeAppPath] = useState('');
   const [zedAppPath, setZedAppPath] = useState('');
   const [codebuddyAutoRefresh, setCodebuddyAutoRefresh] = useState('10');
@@ -643,7 +667,9 @@ export function useSettingsPageController() {
   const [workbuddyAutoRefresh, setWorkbuddyAutoRefresh] = useState('10');
   const [minimaxCodeAutoRefresh, setMinimaxCodeAutoRefresh] = useState('10');
   const [qoderAutoRefresh, setQoderAutoRefresh] = useState('10');
+  const [qoderCnAutoRefresh, setQoderCnAutoRefresh] = useState('10');
   const [zcodeAutoRefresh, setZcodeAutoRefresh] = useState('10');
+  const [t3codeAutoRefresh, setT3codeAutoRefresh] = useState('10');
   const [traeAutoRefresh, setTraeAutoRefresh] = useState('10');
   const [traeSoloAutoRefresh, setTraeSoloAutoRefresh] = useState('10');
   const [traeCnAutoRefresh, setTraeCnAutoRefresh] = useState('10');
@@ -668,7 +694,9 @@ export function useSettingsPageController() {
   const [codebuddyCnQuotaAlertEnabled, setCodebuddyCnQuotaAlertEnabled] = useState(false);
   const [codebuddyCnQuotaAlertThreshold, setCodebuddyCnQuotaAlertThreshold] = useState('20');
   const [qoderQuotaAlertEnabled, setQoderQuotaAlertEnabled] = useState(false);
+  const [qoderCnQuotaAlertEnabled, setQoderCnQuotaAlertEnabled] = useState(false);
   const [qoderQuotaAlertThreshold, setQoderQuotaAlertThreshold] = useState('20');
+  const [qoderCnQuotaAlertThreshold, setQoderCnQuotaAlertThreshold] = useState('20');
   const [traeQuotaAlertEnabled, setTraeQuotaAlertEnabled] = useState(false);
   const [traeQuotaAlertThreshold, setTraeQuotaAlertThreshold] = useState('20');
   const [traeSoloQuotaAlertEnabled, setTraeSoloQuotaAlertEnabled] = useState(false);
@@ -689,8 +717,11 @@ export function useSettingsPageController() {
   const [minimaxCodeAutoRefreshCustomMode, setMinimaxCodeAutoRefreshCustomMode] = useState(false);
   const [codebuddyQuotaAlertThresholdCustomMode, setCodebuddyQuotaAlertThresholdCustomMode] = useState(false);
   const [qoderAutoRefreshCustomMode, setQoderAutoRefreshCustomMode] = useState(false);
+  const [qoderCnAutoRefreshCustomMode, setQoderCnAutoRefreshCustomMode] = useState(false);
   const [zcodeAutoRefreshCustomMode, setZcodeAutoRefreshCustomMode] = useState(false);
+  const [t3codeAutoRefreshCustomMode, setT3codeAutoRefreshCustomMode] = useState(false);
   const [qoderQuotaAlertThresholdCustomMode, setQoderQuotaAlertThresholdCustomMode] = useState(false);
+  const [qoderCnQuotaAlertThresholdCustomMode, setQoderCnQuotaAlertThresholdCustomMode] = useState(false);
   const [traeAutoRefreshCustomMode, setTraeAutoRefreshCustomMode] = useState(false);
   const [traeQuotaAlertThresholdCustomMode, setTraeQuotaAlertThresholdCustomMode] = useState(false);
   const [traeSoloAutoRefreshCustomMode, setTraeSoloAutoRefreshCustomMode] = useState(false);
@@ -721,6 +752,12 @@ export function useSettingsPageController() {
   const [codexAutomaticSessionRepair, setCodexAutomaticSessionRepair] = useState<CodexAutomaticSessionRepair>('quick');
   const [codexAutoRestoreTakeoverOnLaunch, setCodexAutoRestoreTakeoverOnLaunch] = useState(true);
   const [antigravityLaunchOnSwitch, setAntigravityLaunchOnSwitch] = useState(true);
+  const [antigravityDesktopSettings, setAntigravityDesktopSettings] = useState(readAntigravityDesktopSettings);
+  const antigravityRuntimeTarget = useAntigravityRuntimeTarget();
+  const antigravityQuotaCapsuleSyncActive = useAntigravityQuotaCapsuleSyncStatus(
+    antigravityDesktopSettings.antigravity_desktop_quota_capsule_enabled,
+    antigravityRuntimeTarget,
+  );
   const [codexRestartSpecifiedAppOnSwitch, setCodexRestartSpecifiedAppOnSwitch] = useState(false);
   const [codexLocalAccessEntryVisible, setCodexLocalAccessEntryVisible] = useState(true);
   const [codexHideRelayQuota, setCodexHideRelayQuota] = useState(false);
@@ -728,6 +765,7 @@ export function useSettingsPageController() {
   const [antigravityDualSwitchNoRestartEnabled, setAntigravityDualSwitchNoRestartEnabled] = useState(false);
   const [autoSwitchEnabled, setAutoSwitchEnabled] = useState(false);
   const [autoSwitchThreshold, setAutoSwitchThreshold] = useState('20');
+  const [agFamilySettings, setAgFamilySettings] = useState<AntigravityAutoSwitchFamilyConfig>({});
   const [agWindowThresholdsEnabled, setAgWindowThresholdsEnabled] = useState(false);
   const [agFiveHourThreshold, setAgFiveHourThreshold] = useState('5');
   const [agWeeklyThreshold, setAgWeeklyThreshold] = useState('5');
@@ -837,7 +875,7 @@ export function useSettingsPageController() {
         return {
           id: account.id,
           label: account.email,
-          badge: <span className={`tier-badge ${badge.className}`}>{badge.label}</span>,
+          badge: <span className={`tier-badge ${badge.className}`} title={badge.rawTier || badge.label}>{badge.label}</span>,
           searchableText: account.email,
           tags: account.tags || [],
           type,
@@ -1008,9 +1046,6 @@ export function useSettingsPageController() {
   const [reportDefaultPort, setReportDefaultPort] = useState(18081);
   const [reportToken, setReportToken] = useState('');
   const [reportActiveToken, setReportActiveToken] = useState('');
-  const [globalProxyEnabled, setGlobalProxyEnabled] = useState(false);
-  const [globalProxyUrl, setGlobalProxyUrl] = useState('');
-  const [globalProxyNoProxy, setGlobalProxyNoProxy] = useState('');
   const reportRawPreviewUrl = reportActualPort && reportActiveToken
     ? `http://127.0.0.1:${reportActualPort}/report?token=${encodeURIComponent(reportActiveToken)}`
     : '';
@@ -1073,7 +1108,9 @@ export function useSettingsPageController() {
       !workbuddyAutoRefresh.trim() ||
       !minimaxCodeAutoRefresh.trim() ||
       !qoderAutoRefresh.trim() ||
+      !qoderCnAutoRefresh.trim() ||
       !zcodeAutoRefresh.trim() ||
+      !t3codeAutoRefresh.trim() ||
       !traeAutoRefresh.trim() ||
       !traeSoloAutoRefresh.trim() ||
       !traeCnAutoRefresh.trim() ||
@@ -1096,7 +1133,9 @@ export function useSettingsPageController() {
     const workbuddyAutoRefreshNum = parseInt(workbuddyAutoRefresh, 10) || -1;
     const minimaxCodeAutoRefreshNum = parseInt(minimaxCodeAutoRefresh, 10) || -1;
     const qoderAutoRefreshNum = parseInt(qoderAutoRefresh, 10) || -1;
+    const qoderCnAutoRefreshNum = parseInt(qoderCnAutoRefresh, 10) || -1;
     const zcodeAutoRefreshNum = parseInt(zcodeAutoRefresh, 10) || -1;
+    const t3codeAutoRefreshNum = parseInt(t3codeAutoRefresh, 10) || -1;
     const traeAutoRefreshNum = parseInt(traeAutoRefresh, 10) || -1;
     const traeSoloAutoRefreshNum = parseInt(traeSoloAutoRefresh, 10) || -1;
     const traeCnAutoRefreshNum = parseInt(traeCnAutoRefresh, 10) || -1;
@@ -1120,6 +1159,7 @@ export function useSettingsPageController() {
     const parsedWorkbuddyQuotaAlertThreshold = Number.parseInt(workbuddyQuotaAlertThreshold, 10);
     const parsedMinimaxCodeQuotaAlertThreshold = Number.parseInt(minimaxCodeQuotaAlertThreshold, 10);
     const parsedQoderQuotaAlertThreshold = Number.parseInt(qoderQuotaAlertThreshold, 10);
+    const parsedQoderCnQuotaAlertThreshold = Number.parseInt(qoderCnQuotaAlertThreshold, 10);
     const parsedTraeQuotaAlertThreshold = Number.parseInt(traeQuotaAlertThreshold, 10);
     const parsedTraeSoloQuotaAlertThreshold = Number.parseInt(traeSoloQuotaAlertThreshold, 10);
     const parsedTraeCnQuotaAlertThreshold = Number.parseInt(traeCnQuotaAlertThreshold, 10);
@@ -1151,7 +1191,10 @@ export function useSettingsPageController() {
       workbuddy_auto_refresh_minutes: workbuddyAutoRefreshNum,
       minimax_code_auto_refresh_minutes: minimaxCodeAutoRefreshNum,
       qoder_auto_refresh_minutes: qoderAutoRefreshNum,
+      qoder_cn_auto_refresh_minutes: qoderCnAutoRefreshNum,
       zcode_auto_refresh_minutes: zcodeAutoRefreshNum,
+      t3code_auto_refresh_minutes: t3codeAutoRefreshNum,
+      t3code_app_ui_injection_enabled: t3codeAppUiInjectionEnabled,
       trae_auto_refresh_minutes: traeAutoRefreshNum,
       trae_solo_auto_refresh_minutes: traeSoloAutoRefreshNum,
       trae_cn_auto_refresh_minutes: traeCnAutoRefreshNum,
@@ -1188,7 +1231,8 @@ export function useSettingsPageController() {
       codex_oauth_app_version: codexOAuthAppVersion.trim(),
       claude_app_path: claudeAppPath,
       claude_app_scan_roots: claudeAppScanRoots,
-      claude_share_code_sessions_on_switch: isMacOS ? claudeShareCodeSessionsOnSwitch : undefined,
+      claude_share_code_sessions_on_switch:
+        isMacOS || isWindows ? claudeShareCodeSessionsOnSwitch : undefined,
       codex_specified_app_path: codexSpecifiedAppPath,
       vscode_app_path: vscodeAppPath,
       windsurf_app_path: windsurfAppPath,
@@ -1198,8 +1242,8 @@ export function useSettingsPageController() {
       codebuddy_share_sessions_on_switch: codebuddyShareSessionsOnSwitch,
       codebuddy_cn_app_path: codebuddyCnAppPath,
       codebuddy_cn_share_sessions_on_switch: codebuddyCnShareSessionsOnSwitch,
-      qoder_app_path: qoderAppPath,
       zcode_app_path: zcodeAppPath,
+      t3code_app_path: t3codeAppPath,
       trae_app_path: traeAppPath,
       trae_solo_app_path: traeSoloAppPath,
       trae_cn_app_path: traeCnAppPath,
@@ -1215,6 +1259,7 @@ export function useSettingsPageController() {
       trae_solo_cn_app_scan_roots: traeSoloCnAppScanRoots,
       workbuddy_app_path: workbuddyAppPath,
       workbuddy_share_sessions_on_switch: workbuddyShareSessionsOnSwitch,
+      workbuddy_ai_share_sessions_on_switch: workbuddyAiShareSessionsOnSwitch,
       minimax_code_app_path: minimaxCodeAppPath,
       zed_app_path: zedAppPath,
       opencode_sync_on_switch: opencodeSyncOnSwitch,
@@ -1226,11 +1271,13 @@ export function useSettingsPageController() {
       codex_automatic_session_repair: codexAutomaticSessionRepair,
       codex_auto_restore_takeover_on_launch: codexAutoRestoreTakeoverOnLaunch,
       antigravity_launch_on_switch: antigravityLaunchOnSwitch,
+      ...antigravityDesktopSettings,
       codex_restart_specified_app_on_switch: codexRestartSpecifiedAppOnSwitch,
       codex_local_access_entry_visible: codexLocalAccessEntryVisible,
       codex_hide_relay_quota: codexHideRelayQuota,
       top_right_ad_visible: topRightAdVisible,
       antigravity_dual_switch_no_restart_enabled: antigravityDualSwitchNoRestartEnabled,
+      ...agFamilySettings,
       auto_switch_enabled: autoSwitchEnabled,
       auto_switch_threshold: Number.isNaN(parsedAutoSwitchThreshold)
         ? 20
@@ -1290,9 +1337,13 @@ export function useSettingsPageController() {
         ? 20
         : parsedMinimaxCodeQuotaAlertThreshold,
       qoder_quota_alert_enabled: qoderQuotaAlertEnabled,
+      qoder_cn_quota_alert_enabled: qoderCnQuotaAlertEnabled,
       qoder_quota_alert_threshold: Number.isNaN(parsedQoderQuotaAlertThreshold)
         ? 20
         : parsedQoderQuotaAlertThreshold,
+      qoder_cn_quota_alert_threshold: Number.isNaN(parsedQoderCnQuotaAlertThreshold)
+        ? 20
+        : parsedQoderCnQuotaAlertThreshold,
       trae_quota_alert_enabled: traeQuotaAlertEnabled,
       trae_quota_alert_threshold: Number.isNaN(parsedTraeQuotaAlertThreshold)
         ? 20
@@ -1402,7 +1453,10 @@ export function useSettingsPageController() {
     workbuddyAutoRefresh,
     minimaxCodeAutoRefresh,
     qoderAutoRefresh,
+    qoderCnAutoRefresh,
     zcodeAutoRefresh,
+    t3codeAutoRefresh,
+    t3codeAppUiInjectionEnabled,
     cursorAutoRefresh,
     grokAutoRefresh,
     grokSyncOfficialAuthOnSwitch,
@@ -1420,6 +1474,7 @@ export function useSettingsPageController() {
     menuBarQuotaPlatform,
     menuBarAntigravityMetric,
     isMacOS,
+    isWindows,
     floatingCardShowOnStartup,
     startupMinimized,
     rememberMainWindowState,
@@ -1454,8 +1509,8 @@ export function useSettingsPageController() {
     codebuddyShareSessionsOnSwitch,
     codebuddyCnAppPath,
     codebuddyCnShareSessionsOnSwitch,
-    qoderAppPath,
     zcodeAppPath,
+    t3codeAppPath,
     traeAppPath,
     traeSoloAppPath,
     traeCnAppPath,
@@ -1466,6 +1521,7 @@ export function useSettingsPageController() {
     traeSoloCnAppScanRoots,
     workbuddyAppPath,
     workbuddyShareSessionsOnSwitch,
+    workbuddyAiShareSessionsOnSwitch,
     minimaxCodeAppPath,
     zedAppPath,
     opencodeSyncOnSwitch,
@@ -1477,6 +1533,7 @@ export function useSettingsPageController() {
     codexAutomaticSessionRepair,
     codexAutoRestoreTakeoverOnLaunch,
     antigravityLaunchOnSwitch,
+    antigravityDesktopSettings,
     codexRestartSpecifiedAppOnSwitch,
     codexLocalAccessEntryVisible,
     codexHideRelayQuota,
@@ -1484,6 +1541,7 @@ export function useSettingsPageController() {
     antigravityDualSwitchNoRestartEnabled,
     autoSwitchEnabled,
     autoSwitchThreshold,
+    agFamilySettings,
     agWindowThresholdsEnabled,
     agFiveHourThreshold,
     agWeeklyThreshold,
@@ -1519,6 +1577,8 @@ export function useSettingsPageController() {
     minimaxCodeQuotaAlertThreshold,
     qoderQuotaAlertEnabled,
     qoderQuotaAlertThreshold,
+    qoderCnQuotaAlertEnabled,
+    qoderCnQuotaAlertThreshold,
     traeQuotaAlertEnabled,
     traeQuotaAlertThreshold,
     traeSoloQuotaAlertEnabled,
@@ -1696,9 +1756,6 @@ export function useSettingsPageController() {
     const stateRevisionAtStart = generalStateRevisionRef.current;
     generalConfigLoadInFlightRef.current = true;
     setGeneralLoadFailed(false);
-    if (hasHydratedGeneralConfigRef.current) {
-      setGeneralLoaded(false);
-    }
     try {
       const config = await invoke<GeneralConfig>('get_general_config');
       if (loadVersion !== generalConfigLoadVersionRef.current) {
@@ -1779,8 +1836,9 @@ export function useSettingsPageController() {
       setCodebuddyShareSessionsOnSwitch(config.codebuddy_share_sessions_on_switch ?? false);
       setCodebuddyCnAppPath(config.codebuddy_cn_app_path || '');
       setCodebuddyCnShareSessionsOnSwitch(config.codebuddy_cn_share_sessions_on_switch ?? false);
-      setQoderAppPath(config.qoder_app_path || '');
       setZcodeAppPath(config.zcode_app_path || '');
+      setT3codeAppPath(config.t3code_app_path || '');
+      setT3codeAppUiInjectionEnabled(Boolean(config.t3code_app_ui_injection_enabled ?? true));
       setTraeAppPath(config.trae_app_path || '');
       setTraeSoloAppPath(config.trae_solo_app_path || '');
       setTraeCnAppPath(config.trae_cn_app_path || '');
@@ -1793,6 +1851,7 @@ export function useSettingsPageController() {
       setTraeLaunchCandidates([]);
       setWorkbuddyAppPath(config.workbuddy_app_path || '');
       setWorkbuddyShareSessionsOnSwitch(config.workbuddy_share_sessions_on_switch ?? false);
+      setWorkbuddyAiShareSessionsOnSwitch(config.workbuddy_ai_share_sessions_on_switch ?? true);
       setMinimaxCodeAppPath(config.minimax_code_app_path || '');
       setZedAppPath(config.zed_app_path || '');
       setCodebuddyAutoRefresh(String(config.codebuddy_auto_refresh_minutes ?? 10));
@@ -1800,7 +1859,9 @@ export function useSettingsPageController() {
       setWorkbuddyAutoRefresh(String(config.workbuddy_auto_refresh_minutes ?? 10));
       setMinimaxCodeAutoRefresh(String(config.minimax_code_auto_refresh_minutes ?? 10));
       setQoderAutoRefresh(String(config.qoder_auto_refresh_minutes ?? 10));
+      setQoderCnAutoRefresh(String(config.qoder_cn_auto_refresh_minutes ?? 10));
       setZcodeAutoRefresh(String(config.zcode_auto_refresh_minutes ?? 10));
+      setT3codeAutoRefresh(String(config.t3code_auto_refresh_minutes ?? 10));
       setTraeAutoRefresh(String(config.trae_auto_refresh_minutes ?? 10));
       setTraeSoloAutoRefresh(String(config.trae_solo_auto_refresh_minutes ?? 10));
       setTraeCnAutoRefresh(String(config.trae_cn_auto_refresh_minutes ?? 10));
@@ -1818,7 +1879,9 @@ export function useSettingsPageController() {
       setMinimaxCodeQuotaAlertEnabled(config.minimax_code_quota_alert_enabled ?? false);
       setMinimaxCodeQuotaAlertThreshold(String(config.minimax_code_quota_alert_threshold ?? 20));
       setQoderQuotaAlertEnabled(config.qoder_quota_alert_enabled ?? false);
+      setQoderCnQuotaAlertEnabled(config.qoder_cn_quota_alert_enabled ?? false);
       setQoderQuotaAlertThreshold(String(config.qoder_quota_alert_threshold ?? 20));
+      setQoderCnQuotaAlertThreshold(String(config.qoder_cn_quota_alert_threshold ?? 20));
       setTraeQuotaAlertEnabled(config.trae_quota_alert_enabled ?? false);
       setTraeQuotaAlertThreshold(String(config.trae_quota_alert_threshold ?? 20));
       setTraeSoloQuotaAlertEnabled(config.trae_solo_quota_alert_enabled ?? false);
@@ -1838,6 +1901,7 @@ export function useSettingsPageController() {
       setCodexAutomaticSessionRepair(config.codex_automatic_session_repair ?? 'quick');
       setCodexAutoRestoreTakeoverOnLaunch(config.codex_auto_restore_takeover_on_launch ?? true);
       setAntigravityLaunchOnSwitch(config.antigravity_launch_on_switch ?? true);
+      setAntigravityDesktopSettings(readAntigravityDesktopSettings(config));
       setCodexRestartSpecifiedAppOnSwitch(
         config.codex_restart_specified_app_on_switch ?? false,
       );
@@ -1847,6 +1911,12 @@ export function useSettingsPageController() {
       setAntigravityDualSwitchNoRestartEnabled(
         config.antigravity_dual_switch_no_restart_enabled ?? false
       );
+      setAgFamilySettings({
+        auto_switch_claude_enabled: config.auto_switch_claude_enabled ?? true,
+        auto_switch_claude_threshold: config.auto_switch_claude_threshold ?? null,
+        auto_switch_antigravity_enabled: config.auto_switch_antigravity_enabled ?? true,
+        auto_switch_antigravity_threshold: config.auto_switch_antigravity_threshold ?? null,
+      });
       setAutoSwitchEnabled(config.auto_switch_enabled ?? false);
       setAutoSwitchThreshold(String(config.auto_switch_threshold ?? 20));
       setAgWindowThresholdsEnabled(config.auto_switch_window_thresholds_enabled ?? false);
@@ -1896,7 +1966,9 @@ export function useSettingsPageController() {
       setCodebuddyCnAutoRefreshCustomMode(false);
       setWorkbuddyAutoRefreshCustomMode(false);
       setQoderAutoRefreshCustomMode(false);
+      setQoderCnAutoRefreshCustomMode(false);
       setZcodeAutoRefreshCustomMode(false);
+      setT3codeAutoRefreshCustomMode(false);
       setTraeAutoRefreshCustomMode(false);
       setTraeSoloAutoRefreshCustomMode(false);
       setTraeCnAutoRefreshCustomMode(false);
@@ -1913,6 +1985,7 @@ export function useSettingsPageController() {
       setCodebuddyCnQuotaAlertThresholdCustomMode(false);
       setWorkbuddyQuotaAlertThresholdCustomMode(false);
       setQoderQuotaAlertThresholdCustomMode(false);
+      setQoderCnQuotaAlertThresholdCustomMode(false);
       setTraeQuotaAlertThresholdCustomMode(false);
       setTraeSoloQuotaAlertThresholdCustomMode(false);
       setTraeCnQuotaAlertThresholdCustomMode(false);
@@ -1963,9 +2036,6 @@ export function useSettingsPageController() {
       setReportDefaultPort(config.report_default_port);
       setReportToken(config.report_token || '');
       setReportActiveToken(config.report_enabled ? config.report_token.trim() : '');
-      setGlobalProxyEnabled(Boolean(config.global_proxy_enabled));
-      setGlobalProxyUrl(config.global_proxy_url || '');
-      setGlobalProxyNoProxy(config.global_proxy_no_proxy || '');
       setNeedsRestart(false);
     } catch (err) {
       console.error('加载网络配置失败:', err);
@@ -2037,13 +2107,6 @@ export function useSettingsPageController() {
         alert(t('settings.network.reportTokenRequired'));
         return;
       }
-      const normalizedGlobalProxyUrl = globalProxyUrl.trim();
-      const normalizedGlobalProxyNoProxy = globalProxyNoProxy.trim();
-      if (globalProxyEnabled && !normalizedGlobalProxyUrl) {
-        alert(t('settings.network.proxyUrlRequired'));
-        return;
-      }
-
       const result = await invoke<{
         needsRestart: boolean;
         reportActualPort: number | null;
@@ -2054,9 +2117,6 @@ export function useSettingsPageController() {
         reportEnabled,
         reportPort: reportPortNum,
         reportToken: normalizedToken,
-        globalProxyEnabled,
-        globalProxyUrl: normalizedGlobalProxyUrl,
-        globalProxyNoProxy: normalizedGlobalProxyNoProxy,
       });
       
       setReportActualPort(result.reportActualPort);
@@ -2155,10 +2215,10 @@ export function useSettingsPageController() {
       setCodebuddyAppPath(path);
     } else if (target === 'codebuddy_cn') {
       setCodebuddyCnAppPath(path);
-    } else if (target === 'qoder') {
-      setQoderAppPath(path);
     } else if (target === 'zcode') {
       setZcodeAppPath(path);
+    } else if (target === 't3code') {
+      setT3codeAppPath(path);
     } else if (isTraeAppPathTarget(target)) {
       setTraeAppPathValue(target, path);
       setTraeLaunchCandidatesTarget(target);
@@ -2200,6 +2260,8 @@ export function useSettingsPageController() {
         return 'Qoder';
       case 'zcode':
         return 'ZCode';
+      case 't3code':
+        return 'T3 Code';
       case 'trae':
       case 'trae_solo':
       case 'trae_cn':
@@ -2240,6 +2302,9 @@ export function useSettingsPageController() {
     }
     if (target === 'qoder') {
       return t('settings.general.qoderPathReset', '重置默认');
+    }
+    if (target === 'qoder_cn') {
+      return t('settings.general.qoderCnPathReset', '重置默认');
     }
     if (target === 'zcode') {
       return t('settings.general.codexPathReset', '重置默认');
@@ -2498,8 +2563,12 @@ export function useSettingsPageController() {
         return parseRefresh(minimaxCodeAutoRefresh) > 0;
       case 'qoder':
         return parseRefresh(qoderAutoRefresh) > 0;
+      case 'qoder_cn':
+        return parseRefresh(qoderCnAutoRefresh) > 0;
       case 'zcode':
         return parseRefresh(zcodeAutoRefresh) > 0;
+      case 't3code':
+        return parseRefresh(t3codeAutoRefresh) > 0;
       case 'trae':
         return parseRefresh(traeAutoRefresh) > 0;
       case 'trae_solo':
@@ -2525,12 +2594,11 @@ export function useSettingsPageController() {
         <div className="row-label">
           <div className="row-title">{t('settings.general.currentAccountRefreshTitle')}</div>
           <div className="row-desc">
-            {currentRefreshAvailable
-              ? t('settings.general.currentAccountRefreshItemDesc')
-              : t(
-                'settings.general.currentAccountRefreshRequiresAutoRefresh',
-                '需先开启“配额自动刷新”后，才能设置当前账号刷新。',
-              )}
+            {t(resolveCurrentAccountRefreshDescription({
+              platform,
+              autoRefreshAvailable: currentRefreshAvailable,
+              quotaCapsuleSyncActive: antigravityQuotaCapsuleSyncActive,
+            }))}
           </div>
         </div>
         <div className="row-control">
@@ -2656,6 +2724,8 @@ export function useSettingsPageController() {
         return getProviderAccounts(useQoderAccountStore, getQoderAccountDisplayEmail);
       case 'zcode':
         return getProviderAccounts(useZcodeAccountStore, getZcodeAccountDisplayEmail);
+      case 't3code':
+        return getProviderAccounts(useT3codeAccountStore, getT3codeAccountDisplayEmail);
       case 'trae':
         return getTraeAccounts('trae');
       case 'trae_solo':
@@ -3108,7 +3178,9 @@ export function useSettingsPageController() {
   const workbuddyAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(workbuddyAutoRefresh);
   const minimaxCodeAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(minimaxCodeAutoRefresh);
   const qoderAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(qoderAutoRefresh);
+  const qoderCnAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(qoderCnAutoRefresh);
   const zcodeAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(zcodeAutoRefresh);
+  const t3codeAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(t3codeAutoRefresh);
   const traeAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(traeAutoRefresh);
   const traeSoloAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(traeSoloAutoRefresh);
   const traeCnAutoRefreshIsPreset = REFRESH_PRESET_VALUES.includes(traeCnAutoRefresh);
@@ -3128,6 +3200,7 @@ export function useSettingsPageController() {
   const workbuddyQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(workbuddyQuotaAlertThreshold);
   const minimaxCodeQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(minimaxCodeQuotaAlertThreshold);
   const qoderQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(qoderQuotaAlertThreshold);
+  const qoderCnQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(qoderCnQuotaAlertThreshold);
   const traeQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(traeQuotaAlertThreshold);
   const traeSoloQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(traeSoloQuotaAlertThreshold);
   const traeCnQuotaAlertThresholdIsPreset = THRESHOLD_PRESET_VALUES.includes(traeCnQuotaAlertThreshold);
@@ -3280,6 +3353,7 @@ export function useSettingsPageController() {
     antigravityLegacyAppPath,
     antigravityDualSwitchNoRestartEnabled,
     antigravityLaunchOnSwitch,
+    antigravityDesktopSettings,
     antigravityScopeAccounts,
     antigravityScopeTypeOptions,
     antigravitySeamlessSwitchUnlocked,
@@ -3303,6 +3377,8 @@ export function useSettingsPageController() {
     autoSwitchEnabled,
     autoSwitchSelectedAccountIds,
     autoSwitchThreshold,
+    agFamilySettings,
+    setAgFamilySettings,
     agWindowThresholdsEnabled,
     agFiveHourThreshold,
     agWeeklyThreshold,
@@ -3393,9 +3469,6 @@ export function useSettingsPageController() {
     ghcpQuotaAlertThreshold,
     ghcpQuotaAlertThresholdCustomMode,
     ghcpQuotaAlertThresholdIsPreset,
-    globalProxyEnabled,
-    globalProxyNoProxy,
-    globalProxyUrl,
     grokAutoRefresh,
     grokCliPath,
     grokCliSaving,
@@ -3469,7 +3542,6 @@ export function useSettingsPageController() {
     openLink,
     openMenuBarQuotaModal,
     platformSettingsOrder,
-    qoderAppPath,
     qoderAutoRefresh,
     qoderAutoRefreshCustomMode,
     qoderAutoRefreshIsPreset,
@@ -3477,6 +3549,13 @@ export function useSettingsPageController() {
     qoderQuotaAlertThreshold,
     qoderQuotaAlertThresholdCustomMode,
     qoderQuotaAlertThresholdIsPreset,
+    qoderCnAutoRefresh,
+    qoderCnAutoRefreshCustomMode,
+    qoderCnAutoRefreshIsPreset,
+    qoderCnQuotaAlertEnabled,
+    qoderCnQuotaAlertThreshold,
+    qoderCnQuotaAlertThresholdCustomMode,
+    qoderCnQuotaAlertThresholdIsPreset,
     quotaAlertEnabled,
     quotaAlertThreshold,
     quotaAlertThresholdCustomMode,
@@ -3510,6 +3589,7 @@ export function useSettingsPageController() {
     setAntigravityLegacyAppPath,
     setAntigravityDualSwitchNoRestartEnabled,
     setAntigravityLaunchOnSwitch,
+    setAntigravityDesktopSettings,
     setAppAutoLaunchEnabled,
     setAutoImportFromLocalEnabled,
     setAutoImportScanBusy,
@@ -3587,9 +3667,6 @@ export function useSettingsPageController() {
     setGhcpQuotaAlertEnabled,
     setGhcpQuotaAlertThreshold,
     setGhcpQuotaAlertThresholdCustomMode,
-    setGlobalProxyEnabled,
-    setGlobalProxyNoProxy,
-    setGlobalProxyUrl,
     setGrokAutoRefresh,
     setGrokCliPath,
     setGrokCliStatusError,
@@ -3623,12 +3700,16 @@ export function useSettingsPageController() {
     setOpencodeAppPath,
     setOpencodeAuthOverwriteOnSwitch,
     setOpencodeSyncOnSwitch,
-    setQoderAppPath,
     setQoderAutoRefresh,
     setQoderAutoRefreshCustomMode,
     setQoderQuotaAlertEnabled,
     setQoderQuotaAlertThreshold,
     setQoderQuotaAlertThresholdCustomMode,
+    setQoderCnAutoRefresh,
+    setQoderCnAutoRefreshCustomMode,
+    setQoderCnQuotaAlertEnabled,
+    setQoderCnQuotaAlertThreshold,
+    setQoderCnQuotaAlertThresholdCustomMode,
     setQuotaAlertEnabled,
     setQuotaAlertThreshold,
     setQuotaAlertThresholdCustomMode,
@@ -3683,11 +3764,21 @@ export function useSettingsPageController() {
     setWorkbuddyQuotaAlertThreshold,
     setWorkbuddyQuotaAlertThresholdCustomMode,
     setWorkbuddyShareSessionsOnSwitch,
+    setWorkbuddyAiShareSessionsOnSwitch,
     setWsEnabled,
     setWsPort,
     setZcodeAppPath,
     setZcodeAutoRefresh,
     setZcodeAutoRefreshCustomMode,
+    setT3codeAppPath,
+    setT3codeAppUiInjectionEnabled,
+    setT3codeAutoRefresh,
+    setT3codeAutoRefreshCustomMode,
+    t3codeAppPath,
+    t3codeAppUiInjectionEnabled,
+    t3codeAutoRefresh,
+    t3codeAutoRefreshCustomMode,
+    t3codeAutoRefreshIsPreset,
     setZedAppPath,
     setZedAutoRefresh,
     setZedAutoRefreshCustomMode,
@@ -3764,6 +3855,7 @@ export function useSettingsPageController() {
     workbuddyQuotaAlertThresholdCustomMode,
     workbuddyQuotaAlertThresholdIsPreset,
     workbuddyShareSessionsOnSwitch,
+    workbuddyAiShareSessionsOnSwitch,
     wsEnabled,
     wsPort,
     zcodeAppPath,

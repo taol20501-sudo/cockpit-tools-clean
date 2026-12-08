@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useState } from 'react';
 import type {
+  AntigravityRehydrateStatus,
   AntigravityTokenUsageSettings,
   AntigravityUsageRangePreset,
   ConversationDetailResponse,
@@ -18,6 +19,7 @@ const presetSummaryCache = new Map<
   DashboardBundleResponse
 >();
 let lastSyncedAtMs = 0;
+let dataDirRevision = 0;
 let inFlightIncrementalSync: {
   key: string;
   promise: Promise<DashboardBundleResponse>;
@@ -129,6 +131,8 @@ function buildQueryKey(q: DashboardQueryRequest): string {
     q.workspace ?? '',
     q.kind ?? '',
     q.search ?? '',
+    q.source ?? '',
+    q.usagePage ?? null,
     q.tzOffsetMinutes ?? 0,
     q.sort ?? 'lastModifiedTime',
     q.order ?? 'desc',
@@ -145,6 +149,7 @@ function isUnfilteredPresetQuery(q: DashboardQueryRequest): boolean {
     !q.model &&
     !q.workspace &&
     !q.kind &&
+    !q.source &&
     !q.search
   );
 }
@@ -185,15 +190,18 @@ export async function queryAntigravityTokenUsage(
   query?: DashboardQueryRequest,
 ): Promise<DashboardBundleResponse> {
   const effectiveQuery = withDefaultTz(query);
+  const revision = dataDirRevision;
   const res = await invoke<DashboardBundleResponse>(
     'antigravity_query_token_usage',
     {
       query: effectiveQuery,
     },
   );
-  recordBundleInCache(effectiveQuery, res);
-  if (lastSyncedAtMs === 0) {
-    lastSyncedAtMs = Date.now();
+  if (revision === dataDirRevision) {
+    recordBundleInCache(effectiveQuery, res);
+    if (lastSyncedAtMs === 0) {
+      lastSyncedAtMs = Date.now();
+    }
   }
   return res;
 }
@@ -204,6 +212,7 @@ export async function syncAntigravityTokenUsage(
 ): Promise<DashboardBundleResponse> {
   const effectiveQuery = withDefaultTz(query);
   const key = buildQueryKey(effectiveQuery);
+  const revision = dataDirRevision;
 
   if (!rebuild && inFlightIncrementalSync) {
     const inflight = inFlightIncrementalSync;
@@ -222,10 +231,12 @@ export async function syncAntigravityTokenUsage(
         query: effectiveQuery,
       },
     );
-    queryBundleCache.clear();
-    presetSummaryCache.clear();
-    recordBundleInCache(effectiveQuery, res);
-    lastSyncedAtMs = Date.now();
+    if (revision === dataDirRevision) {
+      queryBundleCache.clear();
+      presetSummaryCache.clear();
+      recordBundleInCache(effectiveQuery, res);
+      lastSyncedAtMs = Date.now();
+    }
     return res;
   })();
 
@@ -267,9 +278,31 @@ export async function setAntigravityTokenUsageDataDir(
       query: effectiveQuery,
     },
   );
+  dataDirRevision++;
+  inFlightIncrementalSync = null;
   queryBundleCache.clear();
   presetSummaryCache.clear();
   recordBundleInCache(effectiveQuery, res);
   lastSyncedAtMs = Date.now();
   return res;
+}
+
+export async function setAntigravityRehydrateEnabled(
+  enabled: boolean,
+): Promise<AntigravityRehydrateStatus> {
+  const status = await invoke<AntigravityRehydrateStatus>(
+    'antigravity_set_rehydrate_enabled',
+    { enabled },
+  );
+  queryBundleCache.forEach((bundle) => {
+    if (bundle.settings) {
+      bundle.settings.rehydrate = status;
+    }
+  });
+  presetSummaryCache.forEach((bundle) => {
+    if (bundle.settings) {
+      bundle.settings.rehydrate = status;
+    }
+  });
+  return status;
 }

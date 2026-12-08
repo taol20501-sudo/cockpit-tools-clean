@@ -36,6 +36,7 @@ const topLevelReadmes = [
   ['README.md', read('README.md')],
   ['README.en.md', read('README.en.md')],
   ['README.pt-br.md', read('README.pt-br.md')],
+  ['README.ko.md', read('README.ko.md')],
 ];
 
 expect(tauriConfig.productName === 'Cockpit Tools Clean', 'Clean product name changed');

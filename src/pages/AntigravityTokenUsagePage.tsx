@@ -33,12 +33,24 @@ import {
   type SingleSelectOption,
 } from '../components/SingleSelectDropdown';
 import { AntigravityUsageTrend } from '../components/antigravity/AntigravityUsageTrend';
+import { AntigravityUsageActivity } from '../components/antigravity/AntigravityUsageActivity';
+import {
+  AntigravityActivityHeatmap,
+  formatUsdShort,
+} from '../components/antigravity/AntigravityActivityHeatmap';
+import {
+  UsageShareBar,
+  usageGrayscaleTone,
+  type UsageShareSegment,
+} from '../components/usage/UsageShareBar';
+import '../components/usage/usageEditorial.css';
 import {
   getAntigravityConversationTokenDetail,
   hasRecentAntigravityTokenSync,
   normalizeAntigravityUsageRange,
   peekCachedAntigravityTokenUsage,
   queryAntigravityTokenUsage,
+  setAntigravityRehydrateEnabled,
   setAntigravityTokenUsageDataDir,
   syncAntigravityTokenUsage,
   useAntigravityUsageRange,
@@ -53,6 +65,8 @@ import type {
   TimeGranularity,
 } from '../types/antigravityTokenUsage';
 import type { Page } from '../types/navigation';
+import { buildAntigravityConversationContext } from '../utils/antigravityConversationContext';
+import { formatAntigravityCacheHitRate } from '../utils/antigravityUsageMetrics';
 import {
   formatSessionUsageCount,
   formatSessionUsageTokensShort,
@@ -62,15 +76,16 @@ function TokenAmount({
   value,
   lang,
   compactDecimals = 1,
+  title,
 }: {
   value: number;
   lang: string;
   compactDecimals?: 1 | 2;
+  title?: string;
 }) {
-  const exact = formatSessionUsageCount(value);
   const compact = formatSessionUsageTokensShort(value, lang, compactDecimals);
   return (
-    <strong className="ag-token-amount" title={exact}>
+    <strong className="ag-token-amount" title={title ?? formatSessionUsageCount(value)}>
       {compact}
     </strong>
   );
@@ -118,6 +133,8 @@ export function AntigravityTokenUsagePage({
   const [kindFilter, setKindFilter] = useState<string>('');
   const [modelFilter, setModelFilter] = useState<string>('');
   const [workspaceFilter, setWorkspaceFilter] = useState<string>('');
+  const [sourceFilter, setSourceFilter] = useState('');
+  const [usagePage, setUsagePage] = useState(1);
   const [searchInput, setSearchInput] = useState<string>('');
   const [debouncedSearch, setDebouncedSearch] = useState<string>('');
   const [sortField, setSortField] =
@@ -130,7 +147,7 @@ export function AntigravityTokenUsagePage({
     () =>
       peekCachedAntigravityTokenUsage({
         preset: range,
-        granularity: 'day',
+        granularity: range === 'today' ? 'hour' : 'day',
         kind: '',
         model: '',
         workspace: '',
@@ -139,6 +156,7 @@ export function AntigravityTokenUsagePage({
         order: 'desc',
         page: 1,
         pageSize,
+        usagePage: 1,
       }),
     // Only evaluate once for initial state hydration.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -159,43 +177,74 @@ export function AntigravityTokenUsagePage({
   const [convDetail, setConvDetail] = useState<ConversationDetail | null>(null);
   const [convDetailLoading, setConvDetailLoading] = useState<boolean>(false);
   const [convDetailError, setConvDetailError] = useState<string>('');
+  const contextAnalysis = useMemo(
+    () => convDetail && buildAntigravityConversationContext(
+      convDetail.turns,
+      convDetail.audit?.compactionSteps,
+      convDetail.audit?.compactionCount,
+    ),
+    [convDetail],
+  );
+  const largestContextGrowth = contextAnalysis?.largestGrowth;
+  const signedTokens = useMemo(
+    () => new Intl.NumberFormat(lang, { signDisplay: 'exceptZero' }),
+    [lang],
+  );
+  const [selectedHeatmapDate, setSelectedHeatmapDate] = useState<string | null>(
+    null,
+  );
+  const [rehydrateBusy, setRehydrateBusy] = useState<boolean>(false);
 
   const queryVersionRef = useRef(0);
   const syncVersionRef = useRef(0);
   const latestQueryRef = useRef<DashboardQueryRequest | null>(null);
   const detailReqRef = useRef(0);
   const detailDialogRef = useRef<HTMLDivElement>(null);
+  const hourly = selectedHeatmapDate !== null || range === 'today';
+
+  const resetUsagePages = useCallback(() => {
+    setPage(1);
+    setUsagePage(1);
+  }, []);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedSearch(searchInput.trim());
-      setPage(1);
+      resetUsagePages();
     }, 240);
     return () => window.clearTimeout(timer);
-  }, [searchInput]);
+  }, [resetUsagePages, searchInput]);
 
   const queryPayload = useMemo<DashboardQueryRequest>(
     () => ({
-      preset: range,
-      granularity,
+      preset: selectedHeatmapDate ? 'custom' : range,
+      from: selectedHeatmapDate ?? undefined,
+      to: selectedHeatmapDate ?? undefined,
+      granularity: hourly ? 'hour' : granularity,
       kind: kindFilter,
       model: modelFilter,
       workspace: workspaceFilter,
+      source: sourceFilter,
       search: debouncedSearch,
       sort: sortField,
       order: sortOrder,
       page,
       pageSize,
+      usagePage,
     }),
     [
       debouncedSearch,
       granularity,
+      hourly,
       kindFilter,
       modelFilter,
       page,
       range,
+      selectedHeatmapDate,
       sortField,
       sortOrder,
+      sourceFilter,
+      usagePage,
       workspaceFilter,
     ],
   );
@@ -303,6 +352,41 @@ export function AntigravityTokenUsagePage({
     await runSync(true);
   }, [runSync, t]);
 
+  const changeDataDir = useCallback(
+    async (customDir: string | null) => {
+      const query = latestQueryRef.current ?? queryPayload;
+      const sVer = ++syncVersionRef.current;
+      setSyncing(true);
+      setError('');
+      try {
+        const res = await setAntigravityTokenUsageDataDir(customDir, {
+          ...query,
+          page: 1,
+        });
+        if (sVer !== syncVersionRef.current) return;
+        const currentQuery = latestQueryRef.current ?? queryPayload;
+        // A read started during the scan may still use the previous folder.
+        queryVersionRef.current++;
+        setPage(1);
+        if (currentQuery === query) {
+          setBundle(res);
+          setLoading(false);
+        } else if (currentQuery.page === 1) {
+          void loadQuery(currentQuery);
+        }
+      } catch (err) {
+        if (sVer === syncVersionRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        if (sVer === syncVersionRef.current) {
+          setSyncing(false);
+        }
+      }
+    },
+    [loadQuery, queryPayload],
+  );
+
   const handleChooseDataDir = useCallback(async () => {
     const picked = await openDialog({
       directory: true,
@@ -310,56 +394,33 @@ export function AntigravityTokenUsagePage({
       defaultPath: bundle?.settings.effectiveDataDir || undefined,
     });
     if (!picked || typeof picked !== 'string') return;
-    const qVer = ++queryVersionRef.current;
-    const sVer = ++syncVersionRef.current;
-    setSyncing(true);
-    setError('');
-    try {
-      const res = await setAntigravityTokenUsageDataDir(picked, {
-        ...queryPayload,
-        page: 1,
-      });
-      if (qVer === queryVersionRef.current && sVer === syncVersionRef.current) {
-        setPage(1);
-        setBundle(res);
-        setLoading(false);
-      }
-    } catch (err) {
-      if (sVer === syncVersionRef.current) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      if (sVer === syncVersionRef.current) {
-        setSyncing(false);
-      }
-    }
-  }, [bundle?.settings.effectiveDataDir, queryPayload]);
+    await changeDataDir(picked);
+  }, [bundle?.settings.effectiveDataDir, changeDataDir]);
 
-  const handleResetDataDir = useCallback(async () => {
-    const qVer = ++queryVersionRef.current;
-    const sVer = ++syncVersionRef.current;
-    setSyncing(true);
+  const handleToggleRehydrate = useCallback(async () => {
+    if (!bundle?.settings) return;
+    const nextEnabled = !(bundle.settings.rehydrate?.enabled ?? false);
+    setRehydrateBusy(true);
     setError('');
     try {
-      const res = await setAntigravityTokenUsageDataDir(null, {
-        ...queryPayload,
-        page: 1,
-      });
-      if (qVer === queryVersionRef.current && sVer === syncVersionRef.current) {
-        setPage(1);
-        setBundle(res);
-        setLoading(false);
-      }
+      const nextStatus = await setAntigravityRehydrateEnabled(nextEnabled);
+      setBundle((prev) =>
+        prev
+          ? {
+              ...prev,
+              settings: {
+                ...prev.settings,
+                rehydrate: nextStatus,
+              },
+            }
+          : prev,
+      );
     } catch (err) {
-      if (sVer === syncVersionRef.current) {
-        setError(err instanceof Error ? err.message : String(err));
-      }
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (sVer === syncVersionRef.current) {
-        setSyncing(false);
-      }
+      setRehydrateBusy(false);
     }
-  }, [queryPayload]);
+  }, [bundle?.settings]);
 
   const openConversationDetail = useCallback(async (conversationId: string) => {
     const seq = ++detailReqRef.current;
@@ -462,6 +523,22 @@ export function AntigravityTokenUsagePage({
   );
 
   const summary = bundle?.summary;
+  const instanceDataDirs = summary?.scan.instanceDataDirs;
+  const sourceLabels = useMemo(() => new Map([
+    ['main', t('antigravityTokenUsage.activity.main', 'Primary desktop')],
+    ...(instanceDataDirs ?? []).map((path, index): [string, string] => [
+      path,
+      t('antigravityTokenUsage.activity.secondary', {
+        number: index + 1,
+        defaultValue: 'Secondary desktop {{number}}',
+      }),
+    ]),
+    ['cli', 'Antigravity CLI'],
+  ]), [instanceDataDirs, t]);
+  const sourceOptions: SingleSelectOption[] = [
+    { value: '', label: t('antigravityTokenUsage.activity.allSources', 'All sources') },
+    ...Array.from(sourceLabels, ([value, label]) => ({ value, label })),
+  ];
   const kpi = summary?.kpi;
   const exact = kpi?.exact;
   const estimated = kpi?.estimated;
@@ -471,6 +548,68 @@ export function AntigravityTokenUsagePage({
     (exact?.cacheReadTokens ?? 0) + (exact?.cacheWriteTokens ?? 0);
   const hasAnyData =
     (kpi?.totalConversations ?? 0) > 0 || (kpi?.totalTurns ?? 0) > 0;
+  const showHeatmap =
+    hasAnyData || selectedHeatmapDate !== null || (summary?.heatmap?.length ?? 0) > 0;
+
+  const tokenTypeShareSegments = useMemo<UsageShareSegment[]>(() => {
+    if (!exact) return [];
+    const items: Array<{ id: string; label: string; value: number }> = [
+      {
+        id: 'input',
+        label: t('antigravityTokenUsage.cards.input', 'Input Tokens'),
+        value: exact.inputTokens,
+      },
+      {
+        id: 'cache',
+        label: t('antigravityTokenUsage.cards.cache', 'Cache Tokens'),
+        value: exact.cacheReadTokens + exact.cacheWriteTokens,
+      },
+      {
+        id: 'thinking',
+        label: t('antigravityTokenUsage.cards.thinking', 'Thinking Tokens'),
+        value: exact.thinkingTokens,
+      },
+      {
+        id: 'output',
+        label: t('antigravityTokenUsage.cards.output', 'Output Tokens'),
+        value: exact.outputTokens,
+      },
+    ];
+    return items
+      .filter((item) => item.value > 0)
+      .map((item, idx) => ({
+        id: item.id,
+        label: item.label,
+        value: item.value,
+        color: usageGrayscaleTone(idx),
+      }));
+  }, [exact, t]);
+
+  const modelShareSegments = useMemo<UsageShareSegment[]>(() => {
+    const models = summary?.byModel ?? [];
+    if (models.length === 0) return [];
+    const top = models.slice(0, 4);
+    const restTokens = models
+      .slice(4)
+      .reduce((acc, row) => acc + row.exact.totalTokens, 0);
+    const segments: UsageShareSegment[] = top
+      .filter((row) => row.exact.totalTokens > 0)
+      .map((row, idx) => ({
+        id: row.modelId,
+        label: row.modelDisplayName,
+        value: row.exact.totalTokens,
+        color: usageGrayscaleTone(idx),
+      }));
+    if (restTokens > 0) {
+      segments.push({
+        id: '__other__',
+        label: t('usageEditorial.other', 'Other'),
+        value: restTokens,
+        color: usageGrayscaleTone(segments.length),
+      });
+    }
+    return segments;
+  }, [summary?.byModel, t]);
 
   const renderSortIcon = (field: ConversationSortField) => {
     if (sortField !== field) return null;
@@ -548,7 +687,7 @@ export function AntigravityTokenUsagePage({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                onClick={() => void handleResetDataDir()}
+                onClick={() => void changeDataDir(null)}
                 disabled={syncing}
               >
                 {t('antigravityTokenUsage.dataDir.reset', 'Reset Default')}
@@ -557,16 +696,86 @@ export function AntigravityTokenUsagePage({
           </div>
         ) : null}
 
+        {summary?.scan.instanceDataDirs?.length ? (
+          <details className="ag-token-usage__instance-dirs">
+            <summary>
+              {t('antigravityTokenUsage.dataDir.instanceDirs', {
+                count: summary.scan.instanceDataDirs.length,
+              })}
+            </summary>
+            <ul>
+              {summary.scan.instanceDataDirs.map((dir) => (
+                <li key={dir}><code>{dir}</code></li>
+              ))}
+            </ul>
+          </details>
+        ) : null}
+
+        {settings?.rehydrate ? (
+          <div className="ag-rehydrate-bar">
+            <div className="ag-rehydrate-bar__info">
+              <span className="ag-rehydrate-bar__title">
+                <Brain size={14} />
+                {t(
+                  'antigravityTokenUsage.rehydrate.title',
+                  'Post-Compact Context Rehydration Hook',
+                )}
+              </span>
+              <span
+                className={`ag-rehydrate-bar__badge ${
+                  settings.rehydrate.enabled ? 'is-on' : 'is-off'
+                }`}
+              >
+                {settings.rehydrate.enabled
+                  ? t('antigravityTokenUsage.rehydrate.enabledBadge', 'Active')
+                  : t('antigravityTokenUsage.rehydrate.disabledBadge', 'Off')}
+              </span>
+              <span
+                className="ag-rehydrate-bar__desc"
+                title={settings.rehydrate.hooksConfigPath}
+              >
+                {t(
+                  'antigravityTokenUsage.rehydrate.desc',
+                  'Auto-restores key request timeline & recent files via PreInvocation hook after context compaction (zero binary patch).',
+                )}
+              </span>
+            </div>
+            <div className="ag-rehydrate-bar__actions">
+              <button
+                type="button"
+                className={`btn btn-sm ${
+                  settings.rehydrate.enabled ? 'btn-secondary' : 'btn-primary'
+                }`}
+                onClick={() => void handleToggleRehydrate()}
+                disabled={rehydrateBusy || !settings.rehydrate.pythonAvailable}
+                title={
+                  !settings.rehydrate.pythonAvailable
+                    ? t(
+                        'antigravityTokenUsage.rehydrate.noPython',
+                        'Requires Python 3.10+ on PATH',
+                      )
+                    : settings.rehydrate.scriptPath
+                }
+              >
+                {settings.rehydrate.enabled
+                  ? t('antigravityTokenUsage.rehydrate.disableBtn', 'Disable Hook')
+                  : t('antigravityTokenUsage.rehydrate.enableBtn', 'Enable Hook')}
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         <div className="ag-token-usage__toolbar">
           <label className="ag-token-usage__field">
             <span>
               {t('antigravityTokenUsage.range.label', 'Time Range')}
             </span>
-            <SingleSelectDropdown
+            <SingleSelectDropdown variant="compact"
               value={range}
               options={rangeOptions}
               onChange={(val) => {
-                setPage(1);
+                resetUsagePages();
+                setSelectedHeatmapDate(null);
                 setRange(normalizeAntigravityUsageRange(val));
               }}
               ariaLabel={t(
@@ -578,11 +787,11 @@ export function AntigravityTokenUsagePage({
             />
           </label>
 
-          <label className="ag-token-usage__field">
+          {!hourly && <label className="ag-token-usage__field">
             <span>
               {t('antigravityTokenUsage.granularity.label', 'Granularity')}
             </span>
-            <SingleSelectDropdown
+            <SingleSelectDropdown variant="compact"
               value={granularity}
               options={granularityOptions}
               onChange={(val) => {
@@ -597,17 +806,17 @@ export function AntigravityTokenUsagePage({
               menuWidth={150}
               menuMaxHeight={220}
             />
-          </label>
+          </label>}
 
           <label className="ag-token-usage__field">
             <span>
               {t('antigravityTokenUsage.filters.kindLabel', 'Session Type')}
             </span>
-            <SingleSelectDropdown
+            <SingleSelectDropdown variant="compact"
               value={kindFilter}
               options={kindOptions}
               onChange={(val) => {
-                setPage(1);
+                resetUsagePages();
                 setKindFilter(val);
               }}
               ariaLabel={t(
@@ -623,11 +832,11 @@ export function AntigravityTokenUsagePage({
             <span>
               {t('antigravityTokenUsage.filters.modelLabel', 'Model')}
             </span>
-            <SingleSelectDropdown
+            <SingleSelectDropdown variant="compact"
               value={modelFilter}
               options={modelOptions}
               onChange={(val) => {
-                setPage(1);
+                resetUsagePages();
                 setModelFilter(val);
               }}
               ariaLabel={t(
@@ -646,11 +855,11 @@ export function AntigravityTokenUsagePage({
                 'Workspace',
               )}
             </span>
-            <SingleSelectDropdown
+            <SingleSelectDropdown variant="compact"
               value={workspaceFilter}
               options={workspaceOptions}
               onChange={(val) => {
-                setPage(1);
+                resetUsagePages();
                 setWorkspaceFilter(val);
               }}
               ariaLabel={t(
@@ -661,6 +870,31 @@ export function AntigravityTokenUsagePage({
               menuMaxHeight={280}
             />
           </label>
+
+          <label className="ag-token-usage__field">
+            <span>{t('antigravityTokenUsage.activity.source', 'Instance / source')}</span>
+            <SingleSelectDropdown
+              value={sourceFilter}
+              options={sourceOptions}
+              onChange={(value) => {
+                resetUsagePages();
+                setSourceFilter(value);
+              }}
+              ariaLabel={t('antigravityTokenUsage.activity.source', 'Instance / source')}
+              menuWidth={220}
+            />
+          </label>
+
+          <div className="ag-conv-search ag-usage-filter-search">
+            <Search size={14} aria-hidden="true" />
+            <input
+              type="search"
+              value={searchInput}
+              onChange={(event) => setSearchInput(event.target.value)}
+              placeholder={t('antigravityTokenUsage.filters.searchPlaceholder', 'Search title, session ID, workspace, model…')}
+              aria-label={t('antigravityTokenUsage.filters.searchPlaceholder', 'Search title, session ID, workspace, model…')}
+            />
+          </div>
 
           <div className="ag-token-usage__actions">
             <button
@@ -735,11 +969,12 @@ export function AntigravityTokenUsagePage({
           )}
         </p>
 
-        {loading && !bundle ? (
+        {loading && !bundle && (
           <div className="ag-token-usage__empty">
             {t('common.loading', 'Loading...')}
           </div>
-        ) : !hasAnyData ? (
+        )}
+        {!(loading && !bundle) && !hasAnyData && (
           <div className="ag-token-usage__empty">
             <h4>
               {t(
@@ -759,7 +994,8 @@ export function AntigravityTokenUsagePage({
                   )}
             </p>
           </div>
-        ) : (
+        )}
+        {hasAnyData && (
           <>
             <section className="ag-token-usage__hero">
               <div className="ag-token-usage__hero-head">
@@ -811,6 +1047,12 @@ export function AntigravityTokenUsagePage({
                   </span>
                   <strong>{`${(kpi?.exactCoveragePercent ?? 0).toFixed(1)}%`}</strong>
 
+                  <span title={t('antigravityTokenUsage.activity.cacheFormula', 'Cache read ÷ (uncached input + cache write + cache read), using reported tokens.')}>
+                    <Database size={13} />
+                    {t('antigravityTokenUsage.activity.cacheHit', 'Cache hit rate')}
+                  </span>
+                  <strong>{formatAntigravityCacheHitRate(exact, lang)}</strong>
+
                   <span>
                     <Calendar size={13} />
                     {t('antigravityTokenUsage.cards.avgPerDay', 'Avg / Active Day')}
@@ -821,6 +1063,19 @@ export function AntigravityTokenUsagePage({
                       lang,
                       1,
                     )}
+                  </strong>
+
+                  <span>
+                    <Zap size={13} />
+                    {t('antigravityTokenUsage.cards.refCost', 'API Equiv. Cost')}
+                  </span>
+                  <strong
+                    title={t('antigravityTokenUsage.cards.cacheSavingsHint', {
+                      savings: formatUsdShort(kpi?.cacheSavingsUsd),
+                      defaultValue: 'Prompt cache saved ≈ {{savings}}',
+                    })}
+                  >
+                    ≈ {formatUsdShort(kpi?.estimatedCostUsd)}
                   </strong>
                 </div>
               </div>
@@ -923,8 +1178,68 @@ export function AntigravityTokenUsagePage({
               ) : null}
             </section>
 
-            <AntigravityUsageTrend series={summary?.timeSeries ?? []} />
+            {tokenTypeShareSegments.length > 0 || modelShareSegments.length > 0 ? (
+              <div className="usage-editorial-shares">
+                {tokenTypeShareSegments.length > 0 ? (
+                  <UsageShareBar
+                    title={t('usageEditorial.tokensByType', 'Tokens by Type')}
+                    aside={
+                      (kpi?.cacheSavingsUsd ?? 0) > 0
+                        ? t('antigravityTokenUsage.cards.cacheSavingsHint', {
+                            savings: formatUsdShort(kpi?.cacheSavingsUsd),
+                            defaultValue: 'Prompt cache saved ≈ {{savings}}',
+                          })
+                        : undefined
+                    }
+                    segments={tokenTypeShareSegments}
+                    formatValue={(value) => formatSessionUsageTokensShort(value, lang, 1)}
+                  />
+                ) : null}
+                {modelShareSegments.length > 0 ? (
+                  <UsageShareBar
+                    title={t('antigravityTokenUsage.tables.byModel', 'By Model')}
+                    aside={
+                      (kpi?.estimatedCostUsd ?? 0) > 0
+                        ? `≈ ${formatUsdShort(kpi?.estimatedCostUsd)}`
+                        : undefined
+                    }
+                    segments={modelShareSegments}
+                    formatValue={(value) => formatSessionUsageTokensShort(value, lang, 1)}
+                  />
+                ) : null}
+              </div>
+            ) : null}
 
+            <AntigravityUsageTrend
+              series={summary?.timeSeries ?? []}
+              title={hourly ? t('antigravityTokenUsage.activity.hourly', 'Hourly usage') : undefined}
+            />
+
+            <AntigravityUsageActivity
+              activity={summary?.usageActivity}
+              sourceLabels={sourceLabels}
+              busy={loading || syncing}
+              onPage={setUsagePage}
+              onOpen={openConversationDetail}
+            />
+
+          </>
+        )}
+
+        {showHeatmap && (
+          <AntigravityActivityHeatmap
+            points={summary?.heatmap ?? []}
+            selectedDate={selectedHeatmapDate}
+            onSelectDate={(nextDate) => {
+              resetUsagePages();
+              setSelectedHeatmapDate(nextDate);
+            }}
+            lang={lang}
+          />
+        )}
+
+        {hasAnyData && (
+          <>
             <div className="ag-token-usage__grids">
               <section className="ag-token-section">
                 <div className="ag-token-section__head">
@@ -952,8 +1267,12 @@ export function AntigravityTokenUsagePage({
                         <th className="is-num">Thinking</th>
                         <th className="is-num">Output</th>
                         <th className="is-num">Cache</th>
+                        <th className="is-num">{t('antigravityTokenUsage.activity.cacheHit', 'Cache hit rate')}</th>
                         <th className="is-num">
                           {t('antigravityTokenUsage.tables.total', 'Total')}
+                        </th>
+                        <th className="is-num">
+                          {t('antigravityTokenUsage.cards.refCost', 'API Equiv. Cost')}
                         </th>
                         <th className="is-num">%</th>
                       </tr>
@@ -961,7 +1280,7 @@ export function AntigravityTokenUsagePage({
                     <tbody>
                       {(summary?.byModel ?? []).length === 0 ? (
                         <tr>
-                          <td colSpan={8}>
+                          <td colSpan={10}>
                             {t(
                               'antigravityTokenUsage.empty.noRows',
                               'No matching data',
@@ -974,7 +1293,7 @@ export function AntigravityTokenUsagePage({
                             key={row.modelId}
                             className="is-clickable"
                             onClick={() => {
-                              setPage(1);
+                              resetUsagePages();
                               setModelFilter(
                                 modelFilter === row.modelId ? '' : row.modelId,
                               );
@@ -1028,10 +1347,16 @@ export function AntigravityTokenUsagePage({
                               />
                             </td>
                             <td className="is-num">
+                              {formatAntigravityCacheHitRate(row.exact, lang)}
+                            </td>
+                            <td className="is-num">
                               <TokenAmount
                                 value={row.exact.totalTokens}
                                 lang={lang}
                               />
+                            </td>
+                            <td className="is-num">
+                              ≈ {formatUsdShort(row.estimatedCostUsd)}
                             </td>
                             <td className="is-num">
                               <div className="ag-share-bar">
@@ -1085,13 +1410,19 @@ export function AntigravityTokenUsagePage({
                         <th className="is-num">
                           {t('antigravityTokenUsage.tables.total', 'Total')}
                         </th>
+                        <th className="is-num">
+                          {t(
+                            'antigravityTokenUsage.cards.refCost',
+                            'API Equiv. Cost',
+                          )}
+                        </th>
                         <th className="is-num">%</th>
                       </tr>
                     </thead>
                     <tbody>
                       {(summary?.byWorkspace ?? []).length === 0 ? (
                         <tr>
-                          <td colSpan={8}>
+                          <td colSpan={9}>
                             {t(
                               'antigravityTokenUsage.empty.noRows',
                               'No matching data',
@@ -1104,7 +1435,7 @@ export function AntigravityTokenUsagePage({
                             key={row.workspaceKey}
                             className="is-clickable"
                             onClick={() => {
-                              setPage(1);
+                              resetUsagePages();
                               setWorkspaceFilter(
                                 workspaceFilter === row.workspaceKey
                                   ? ''
@@ -1159,6 +1490,9 @@ export function AntigravityTokenUsagePage({
                                 value={row.exact.totalTokens}
                                 lang={lang}
                               />
+                            </td>
+                            <td className="is-num">
+                              ≈ {formatUsdShort(row.estimatedCostUsd)}
                             </td>
                             <td className="is-num">
                               <div className="ag-share-bar">
@@ -1224,7 +1558,7 @@ export function AntigravityTokenUsagePage({
                           key={row.kind}
                           className="is-clickable"
                           onClick={() => {
-                            setPage(1);
+                            resetUsagePages();
                             setKindFilter(
                               kindFilter === row.kind ? '' : row.kind,
                             );
@@ -1290,30 +1624,6 @@ export function AntigravityTokenUsagePage({
                   )}{' '}
                   ({formatSessionUsageCount(conversations?.totalItems ?? 0)})
                 </h4>
-                <div className="ag-conv-controls">
-                  <div className="ag-conv-search">
-                    <Search size={14} />
-                    <input
-                      type="text"
-                      value={searchInput}
-                      onChange={(e) => setSearchInput(e.target.value)}
-                      placeholder={t(
-                        'antigravityTokenUsage.filters.searchPlaceholder',
-                        'Search title, session ID, workspace, model…',
-                      )}
-                    />
-                    {searchInput ? (
-                      <button
-                        type="button"
-                        className="ag-sort-th-btn"
-                        onClick={() => setSearchInput('')}
-                        aria-label="Clear"
-                      >
-                        <X size={13} />
-                      </button>
-                    ) : null}
-                  </div>
-                </div>
               </div>
 
               <div className="ag-token-table-wrap">
@@ -1399,6 +1709,16 @@ export function AntigravityTokenUsagePage({
                         <button
                           type="button"
                           className="ag-sort-th-btn"
+                          onClick={() => handleSortColumn('estimatedCostUsd')}
+                        >
+                          {t('antigravityTokenUsage.cards.refCost', 'API Equiv. Cost')}
+                          {renderSortIcon('estimatedCostUsd')}
+                        </button>
+                      </th>
+                      <th className="is-num">
+                        <button
+                          type="button"
+                          className="ag-sort-th-btn"
                           onClick={() => handleSortColumn('lastModifiedTime')}
                         >
                           {t(
@@ -1413,7 +1733,7 @@ export function AntigravityTokenUsagePage({
                   <tbody>
                     {(conversations?.items ?? []).length === 0 ? (
                       <tr>
-                        <td colSpan={10}>
+                        <td colSpan={11}>
                           {t(
                             'antigravityTokenUsage.empty.noRows',
                             'No matching data',
@@ -1448,6 +1768,14 @@ export function AntigravityTokenUsagePage({
                           </td>
                           <td>
                             <KindBadge kind={conv.kind} />
+                            {conv.clientSource === 'cli' ? (
+                              <>
+                                {' '}
+                                <span className="ag-source-badge is-cli">
+                                  CLI
+                                </span>
+                              </>
+                            ) : null}
                           </td>
                           <td title={conv.modelDisplayNames.join(', ')}>
                             {conv.primaryModelDisplayName || '—'}
@@ -1487,6 +1815,9 @@ export function AntigravityTokenUsagePage({
                               value={conv.exact.totalTokens}
                               lang={lang}
                             />
+                          </td>
+                          <td className="is-num">
+                            ≈ {formatUsdShort(conv.estimatedCostUsd)}
                           </td>
                           <td className="is-num">
                             {formatDateTimeShort(conv.lastModifiedTime, lang)}
@@ -1607,7 +1938,7 @@ export function AntigravityTokenUsagePage({
                     <div className="ag-token-usage__error" role="alert">
                       {convDetailError}
                     </div>
-                  ) : convDetail ? (
+                  ) : convDetail && contextAnalysis ? (
                     <>
                       <div className="ag-conv-modal__kpis">
                         <div className="ag-conv-modal__kpi">
@@ -1695,7 +2026,154 @@ export function AntigravityTokenUsagePage({
                             {convDetail.turnCount} / {convDetail.stepCount}
                           </strong>
                         </div>
+                        <div className="ag-conv-modal__kpi">
+                          <span>
+                            {t(
+                              'antigravityTokenUsage.cards.refCost',
+                              'API Equiv. Cost',
+                            )}
+                          </span>
+                          <strong
+                            title={t(
+                              'antigravityTokenUsage.cards.cacheSavingsHint',
+                              {
+                                savings: formatUsdShort(
+                                  convDetail.cacheSavingsUsd,
+                                ),
+                                defaultValue:
+                                  'Prompt cache saved ≈ {{savings}}',
+                              },
+                            )}
+                          >
+                            ≈ {formatUsdShort(convDetail.estimatedCostUsd)}
+                          </strong>
+                        </div>
                       </div>
+
+                      {convDetail.audit ? (
+                        <section className="ag-token-section">
+                          <h4>
+                            {t(
+                              'antigravityTokenUsage.audit.title',
+                              'Session Context & Execution Audit',
+                            )}
+                          </h4>
+                          <div className="ag-conv-audit">
+                            {convDetail.audit.peakContextTokens > 0 ? (
+                              <>
+                                <div className="ag-conv-audit__bar-row">
+                                  <span>
+                                    {t(
+                                      'antigravityTokenUsage.audit.peakContext',
+                                      'Peak Context Footprint',
+                                    )}
+                                    :{' '}
+                                    <strong>
+                                      {formatSessionUsageCount(
+                                        convDetail.audit.peakContextTokens,
+                                      )}{' '}
+                                      /{' '}
+                                      {formatSessionUsageCount(
+                                        convDetail.audit.contextLimitTokens,
+                                      )}{' '}
+                                      (
+                                      {convDetail.audit.peakContextPercent.toFixed(
+                                        1,
+                                      )}
+                                      %)
+                                    </strong>
+                                  </span>
+                                  {convDetail.audit.compactionCount > 0 ? (
+                                    <span className="ag-conv-audit__pill is-compaction">
+                                      {t(
+                                        'antigravityTokenUsage.audit.compactions',
+                                        {
+                                          count:
+                                            convDetail.audit.compactionCount,
+                                          defaultValue:
+                                            '{{count}} Compaction(s)',
+                                        },
+                                      )}
+                                    </span>
+                                  ) : null}
+                                </div>
+                                <div className="ag-conv-audit__bar-track">
+                                  <div
+                                    className="ag-conv-audit__bar-fill"
+                                    style={{
+                                      width: `${Math.min(100, Math.max(2, convDetail.audit.peakContextPercent))}%`,
+                                    }}
+                                  />
+                                </div>
+                              </>
+                            ) : null}
+
+                            <div className="ag-conv-audit__pills">
+                              <span className="ag-conv-audit__pill">
+                                {t(
+                                  'antigravityTokenUsage.audit.userPrompts',
+                                  'User Prompts',
+                                )}
+                                :{' '}
+                                <strong>
+                                  {convDetail.audit.userPromptCount}
+                                </strong>
+                              </span>
+                              <span className="ag-conv-audit__pill">
+                                {t(
+                                  'antigravityTokenUsage.audit.toolCalls',
+                                  'Tool Calls',
+                                )}
+                                :{' '}
+                                <strong>
+                                  {convDetail.audit.toolCallCount}
+                                </strong>
+                              </span>
+                              <span className="ag-conv-audit__pill">
+                                {t(
+                                  'antigravityTokenUsage.audit.fileOps',
+                                  'File R/W',
+                                )}
+                                :{' '}
+                                <strong>
+                                  {convDetail.audit.fileReadCount} /{' '}
+                                  {convDetail.audit.fileEditCount}
+                                </strong>
+                              </span>
+                              <span className="ag-conv-audit__pill">
+                                {t(
+                                  'antigravityTokenUsage.audit.commands',
+                                  'Commands',
+                                )}
+                                :{' '}
+                                <strong>
+                                  {convDetail.audit.commandExecutionCount}
+                                </strong>
+                              </span>
+                              {convDetail.audit.subagentSpawnCount > 0 ? (
+                                <span className="ag-conv-audit__pill">
+                                  {t(
+                                    'antigravityTokenUsage.audit.subagents',
+                                    'Subagents',
+                                  )}
+                                  :{' '}
+                                  <strong>
+                                    {convDetail.audit.subagentSpawnCount}
+                                  </strong>
+                                </span>
+                              ) : null}
+                              {convDetail.audit.topTools.map((tool) => (
+                                <span
+                                  key={tool.toolName}
+                                  className="ag-conv-audit__pill"
+                                >
+                                  <code>{tool.toolName}</code> ×{tool.count}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        </section>
+                      ) : null}
 
                       {convDetail.children.length > 0 ? (
                         <section className="ag-token-section">
@@ -1829,6 +2307,34 @@ export function AntigravityTokenUsagePage({
                           )}{' '}
                           ({convDetail.turns.length})
                         </h4>
+                        <div className="ag-conv-context-summary">
+                          {largestContextGrowth && (
+                            <div className="ag-conv-context-growth">
+                              <strong>
+                                {t('antigravityTokenUsage.context.largestGrowth', {
+                                  step: largestContextGrowth.stepIndex,
+                                  total: signedTokens.format(largestContextGrowth.change.total),
+                                })}
+                              </strong>
+                              <span>
+                                {t('antigravityTokenUsage.context.growthParts', {
+                                  input: signedTokens.format(largestContextGrowth.change.input),
+                                  read: signedTokens.format(largestContextGrowth.change.cacheRead),
+                                  write: signedTokens.format(largestContextGrowth.change.cacheWrite),
+                                })}
+                              </span>
+                            </div>
+                          )}
+                          {convDetail.turns.length > 0 && (
+                            <p>{t('antigravityTokenUsage.context.coverage', contextAnalysis.coverage)}</p>
+                          )}
+                          <p>{t('antigravityTokenUsage.context.method')}</p>
+                          {contextAnalysis.unplacedCompactions > 0 && (
+                            <p>{t('antigravityTokenUsage.context.unplacedCompactions', {
+                              count: contextAnalysis.unplacedCompactions,
+                            })}</p>
+                          )}
+                        </div>
                         <div className="ag-token-table-wrap">
                           <table className="ag-token-table">
                             <thead>
@@ -1846,10 +2352,11 @@ export function AntigravityTokenUsagePage({
                                     'Model',
                                   )}
                                 </th>
-                                <th className="is-num">Input</th>
-                                <th className="is-num">Thinking</th>
-                                <th className="is-num">Output</th>
-                                <th className="is-num">Cache</th>
+                                <th className="is-num">{t('antigravityTokenUsage.context.requestContext')}</th>
+                                <th className="is-num">{t('antigravityTokenUsage.summary.input')}</th>
+                                <th className="is-num">{t('antigravityTokenUsage.summary.thinking')}</th>
+                                <th className="is-num">{t('antigravityTokenUsage.summary.output')}</th>
+                                <th className="is-num">{t('antigravityTokenUsage.summary.cache')}</th>
                                 <th className="is-num">
                                   {t(
                                     'antigravityTokenUsage.tables.total',
@@ -1859,71 +2366,112 @@ export function AntigravityTokenUsagePage({
                               </tr>
                             </thead>
                             <tbody>
-                              {convDetail.turns.map((turn, idx) => (
-                                <tr key={`${turn.stepIndex}-${idx}`}>
-                                  <td>#{turn.stepIndex}</td>
-                                  <td>
-                                    {formatDateTimeShort(turn.timestamp, lang)}
-                                  </td>
-                                  <td>
-                                    {turn.modelDisplayName}
-                                    {!turn.isExact ? ' (~)' : ''}
-                                  </td>
-                                  <td className="is-num">
-                                    <TokenAmount
-                                      value={
-                                        turn.isExact
-                                          ? turn.exact.inputTokens
-                                          : turn.estimated.inputTokens
-                                      }
-                                      lang={lang}
-                                    />
-                                  </td>
-                                  <td className="is-num">
-                                    {turn.isExact ? (
-                                      <TokenAmount
-                                        value={turn.exact.thinkingTokens}
-                                        lang={lang}
-                                      />
-                                    ) : (
-                                      '—'
-                                    )}
-                                  </td>
-                                  <td className="is-num">
-                                    <TokenAmount
-                                      value={
-                                        turn.isExact
-                                          ? turn.exact.outputTokens
-                                          : turn.estimated.outputTokens
-                                      }
-                                      lang={lang}
-                                    />
-                                  </td>
-                                  <td className="is-num">
-                                    {turn.isExact ? (
+                              {contextAnalysis.entries.map((entry, idx) => {
+                                if (entry.kind === 'compaction') {
+                                  return (
+                                    <tr className="ag-conv-context-compaction" key={`compaction-${entry.stepIndex}`}>
+                                      <td>#{entry.stepIndex}</td>
+                                      <td colSpan={8}>{t('antigravityTokenUsage.context.compactionStep')}</td>
+                                    </tr>
+                                  );
+                                }
+                                const { turn, context, change } = entry;
+                                return (
+                                  <tr
+                                    key={`turn-${turn.stepIndex}-${idx}`}
+                                    className={turn.stepIndex === largestContextGrowth?.stepIndex ? 'ag-conv-context-peak' : undefined}
+                                  >
+                                    <td>#{turn.stepIndex}</td>
+                                    <td>
+                                      {formatDateTimeShort(turn.timestamp, lang)}
+                                    </td>
+                                    <td className="ag-conv-context-model" title={turn.modelDisplayName}>
+                                      {turn.modelDisplayName}
+                                      {!turn.isExact ? ' (~)' : ''}
+                                    </td>
+                                    <td className="is-num">
+                                      {context.kind === 'reported' ? (
+                                        <>
+                                          <TokenAmount
+                                            value={context.amount.total}
+                                            lang={lang}
+                                            title={`${formatSessionUsageCount(context.amount.total)} · ${t('antigravityTokenUsage.context.growthParts', {
+                                              input: formatSessionUsageCount(context.amount.input),
+                                              read: formatSessionUsageCount(context.amount.cacheRead),
+                                              write: formatSessionUsageCount(context.amount.cacheWrite),
+                                            })}`}
+                                          />
+                                          {change && change.total !== 0 && (
+                                            <span className="ag-conv-context-change">
+                                              {signedTokens.format(change.total)}
+                                            </span>
+                                          )}
+                                        </>
+                                      ) : context.kind === 'estimated' ? (
+                                        <>≈ <TokenAmount value={context.total} lang={lang} /></>
+                                      ) : (
+                                        <span aria-label={t('common.noData')}>—</span>
+                                      )}
+                                    </td>
+                                    <td className="is-num">
                                       <TokenAmount
                                         value={
-                                          turn.exact.cacheReadTokens +
-                                          turn.exact.cacheWriteTokens
+                                          turn.isExact
+                                            ? turn.exact.inputTokens
+                                            : turn.estimated.inputTokens
                                         }
                                         lang={lang}
                                       />
-                                    ) : (
-                                      '—'
-                                    )}
-                                  </td>
-                                  <td className="is-num">
-                                    <TokenAmount
-                                      value={
-                                        turn.isExact
-                                          ? turn.exact.totalTokens
-                                          : turn.estimated.totalTokens
-                                      }
-                                      lang={lang}
-                                    />
-                                  </td>
-                                </tr>
-                              ))}
+                                    </td>
+                                    <td className="is-num">
+                                      {turn.isExact ? (
+                                        <TokenAmount
+                                          value={turn.exact.thinkingTokens}
+                                          lang={lang}
+                                        />
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td className="is-num">
+                                      <TokenAmount
+                                        value={
+                                          turn.isExact
+                                            ? turn.exact.outputTokens
+                                            : turn.estimated.outputTokens
+                                        }
+                                        lang={lang}
+                                      />
+                                    </td>
+                                    <td className="is-num">
+                                      {turn.isExact ? (
+                                        <TokenAmount
+                                          value={
+                                            turn.exact.cacheReadTokens +
+                                            turn.exact.cacheWriteTokens
+                                          }
+                                          lang={lang}
+                                        />
+                                      ) : (
+                                        '—'
+                                      )}
+                                    </td>
+                                    <td className="is-num">
+                                      <TokenAmount
+                                        value={
+                                          turn.isExact
+                                            ? turn.exact.totalTokens
+                                            : turn.estimated.totalTokens
+                                        }
+                                        lang={lang}
+                                      />
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                              {contextAnalysis.entries.length === 0 && (
+                                <tr><td colSpan={9}>{t('antigravityTokenUsage.empty.noRows')}</td></tr>
+                              )}
                             </tbody>
                           </table>
                         </div>

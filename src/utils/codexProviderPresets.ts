@@ -221,6 +221,14 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
     apiKeyUrl: "https://app.requesty.ai/api-keys",
   },
   {
+    id: "teamorouter",
+    name: "TeamoRouter",
+    baseUrls: ["https://api.teamorouter.com/v1"],
+    modelCatalog: ["gpt-6.2-astra", "gpt-6.2-sol"],
+    website: "https://teamorouter.com/",
+    apiKeyUrl: "https://teamorouter.com/dashboard?tab=api-keys",
+  },
+  {
     id: "aicodemirror",
     name: "AICodeMirror",
     baseUrls: [
@@ -433,6 +441,14 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
     apiKeyUrl: "https://console.atlascloud.ai/api-keys",
   },
   {
+    id: "trustedrouter",
+    name: "TrustedRouter",
+    baseUrls: ["https://api.trustedrouter.com/v1"],
+    modelCatalog: ["openai/gpt-6.1-terra", "deepseek/deepseek-v4-flash"],
+    website: "https://trustedrouter.com/",
+    apiKeyUrl: "https://trustedrouter.com/console/api-keys",
+  },
+  {
     id: "aigrow",
     name: "AIGROW",
     baseUrls: ["https://aigrow.gg/v1"],
@@ -462,6 +478,41 @@ export const CODEX_API_PROVIDER_PRESETS: readonly CodexApiProviderPreset[] = [
     modelCatalog: ["gpt-5.4", "gpt-6.2-astra"],
     website: "https://www.worldrouter.ai/",
     apiKeyUrl: "https://www.worldrouter.ai/dashboard/api-keys",
+  },
+  {
+    id: "onomeo",
+    name: "onomeo",
+    baseUrls: ["https://onomeo.com/v1"],
+    modelCatalog: ["gpt-6.2-sol", "gpt-6.2-astra"],
+    website: "https://onomeo.com/",
+    apiKeyUrl: "https://onomeo.com/dashboard",
+  },
+  {
+    id: "llmtr",
+    name: "LLMTR",
+    baseUrls: ["https://llmtr.com/v1"],
+    modelCatalog: [
+      "openai/gpt-6.2-sol",
+      "openai/gpt-6.2-astra",
+      "openai/gpt-6.1-terra",
+      "openai/gpt-6-luna",
+    ],
+    website: "https://llmtr.com/",
+    apiKeyUrl: "https://llmtr.com/dashboard/keys",
+  },
+  {
+    id: "morse",
+    name: "Morse",
+    baseUrls: ["https://inference.trymorse.ai/v1"],
+    modelCatalog: [
+      "deepseek/deepseek-v4.1-flash",
+      "z-ai/glm-5.3-uncensored",
+      "z-ai/glm-5.3",
+      "deepseek/deepseek-v4-pro-0813",
+      "qwen/qwen3-coder",
+    ],
+    website: "https://trymorse.ai/inference",
+    apiKeyUrl: "https://console.trymorse.ai",
   },
 ];
 

@@ -9,7 +9,9 @@ import * as cursorService from './cursorService';
 import * as codebuddyService from './codebuddyService';
 import * as codebuddyCnService from './codebuddyCnService';
 import * as qoderService from './qoderService';
+import * as qoderCnService from './qoderCnService';
 import * as zcodeService from './zcodeService';
+import * as t3codeService from './t3codeService';
 import * as traeService from './traeService';
 import * as workbuddyService from './workbuddyService';
 import * as workbuddyAiService from './workbuddyAiService';
@@ -37,8 +39,8 @@ interface TransferAdapter {
   importFromJson: (jsonContent: string) => Promise<unknown[]>;
 }
 
-// Grok exports are intentionally metadata-only and cannot restore a login, so
-// it is excluded from the generic credential backup/import pipeline.
+// Grok and Gemini Desktop sessions are bound to the local device/client state
+// and are excluded from the generic credential backup/import pipeline.
 const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
   antigravity: {
     listAccounts: accountService.listAccounts,
@@ -95,6 +97,11 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     exportAccounts: codebuddyCnService.exportCodebuddyCnAccounts,
     importFromJson: codebuddyCnService.importCodebuddyCnFromJson,
   },
+  qoder_cn: {
+    listAccounts: qoderCnService.listQoderAccounts,
+    exportAccounts: qoderCnService.exportQoderAccounts,
+    importFromJson: qoderCnService.importQoderFromJson,
+  },
   qoder: {
     listAccounts: qoderService.listQoderAccounts,
     exportAccounts: qoderService.exportQoderAccounts,
@@ -104,6 +111,11 @@ const PLATFORM_ADAPTERS: Partial<Record<PlatformId, TransferAdapter>> = {
     listAccounts: zcodeService.listZcodeAccounts,
     exportAccounts: zcodeService.exportZcodeAccounts,
     importFromJson: zcodeService.importZcodeFromJson,
+  },
+  t3code: {
+    listAccounts: t3codeService.listT3codeAccounts,
+    exportAccounts: t3codeService.exportT3codeAccounts,
+    importFromJson: t3codeService.importT3codeFromJson,
   },
   trae: {
     listAccounts: traeService.listTraeAccounts,
@@ -271,7 +283,10 @@ function estimatePayloadCount(payload: AccountTransferPlatformPayload): number {
   return 1;
 }
 
-async function exportPlatformPayload(platform: PlatformId): Promise<AccountTransferPlatformPayload> {
+async function exportPlatformPayload(
+  platform: PlatformId,
+  _purpose: 'transfer' | 'backup',
+): Promise<AccountTransferPlatformPayload> {
   const adapter = PLATFORM_ADAPTERS[platform];
   if (!adapter) {
     return {
@@ -299,10 +314,10 @@ async function exportPlatformPayload(platform: PlatformId): Promise<AccountTrans
   };
 }
 
-export async function buildAccountTransferBundle(): Promise<AccountTransferBundle> {
+export async function buildAccountTransferBundle(purpose: 'transfer' | 'backup' = 'transfer'): Promise<AccountTransferBundle> {
   const entries: Array<readonly [PlatformId, AccountTransferPlatformPayload]> = [];
   for (const platform of ALL_PLATFORM_IDS) {
-    const payload = await exportPlatformPayload(platform);
+    const payload = await exportPlatformPayload(platform, purpose);
     entries.push([platform, payload] as const);
   }
 

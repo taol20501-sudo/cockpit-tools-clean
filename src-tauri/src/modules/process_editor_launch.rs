@@ -1123,6 +1123,23 @@ pub fn start_workbuddy_default_with_args_with_new_window(
         } else {
             cmd.creation_flags(0x08000000);
         }
+        // WorkBuddy 5.12+ 的进程探测依赖 cmdline 中的 `--user-data-dir` 区分实例。
+        // 默认实例此前不传该参数，导致其主进程在探测中恒为 dir=None；切号时
+        // allow_none_for_target 会把多开实例的子进程也当成默认实例误杀，
+        // 表现为「一个账号窗口丢失但列表仍显示已启动」。显式声明默认 Electron
+        // userData，使默认实例与多开实例拥有同等可辨识的目录标记。
+        let has_explicit_user_data_dir = extra_args.iter().any(|arg| {
+            let trimmed = arg.trim();
+            trimmed.starts_with("--user-data-dir=") || trimmed == "--user-data-dir"
+        });
+        if !has_explicit_user_data_dir {
+            let default_electron_dir =
+                crate::modules::workbuddy_instance::get_default_workbuddy_user_data_dir()?;
+            cmd.arg(format!(
+                "--user-data-dir={}",
+                default_electron_dir.to_string_lossy()
+            ));
+        }
         if use_new_window {
             cmd.arg("--new-window");
         } else {
@@ -1136,7 +1153,10 @@ pub fn start_workbuddy_default_with_args_with_new_window(
         }
         let child = spawn_command_with_trace(&mut cmd)
             .map_err(|e| format!("启动 WorkBuddy 失败：{}", e))?;
-        crate::modules::logger::log_info("WorkBuddy 默认实例启动命令已发送");
+        crate::modules::logger::log_info(&format!(
+            "WorkBuddy 默认实例启动命令已发送; explicit_user_data_dir={}",
+            !has_explicit_user_data_dir
+        ));
         return Ok(child.id());
     }
 
@@ -1354,6 +1374,32 @@ pub fn start_qoder_with_args_with_new_window(
         let _ = (user_data_dir, extra_args, use_new_window);
         Err("Qoder 应用多开仅支持 macOS、Windows 和 Linux".to_string())
     }
+}
+
+/// Starts the resolved native Qoder desktop client.
+#[cfg(target_os = "windows")]
+pub(crate) fn start_qoder_desktop(launch_path: &std::path::Path, app: &str) -> Result<u32, String> {
+    use std::os::windows::process::CommandExt;
+
+    if !launch_path.is_file() {
+        return Err(app_path_missing_error(app));
+    }
+    let mut cmd = Command::new(launch_path);
+    apply_managed_proxy_env_to_command(&mut cmd);
+    if let Some(parent) = launch_path.parent() {
+        cmd.current_dir(parent);
+    }
+    if should_detach_child() {
+        cmd.creation_flags(0x0800_0000 | CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        cmd.creation_flags(0x0800_0000);
+    }
+    let child = spawn_command_with_trace(&mut cmd).map_err(|error| error.to_string())?;
+    crate::modules::logger::log_info("Qoder 桌面端启动命令已发送");
+    Ok(child.id())
 }
 
 pub fn start_qoder_default_with_args_with_new_window(
@@ -1657,10 +1703,11 @@ pub fn start_trae_platform_with_args_with_new_window(
             cmd.creation_flags(0x08000000);
         }
         cmd.arg("--user-data-dir").arg(target);
+        // use_new_window=false 表示冷启动（切号/启动实例前会先关闭客户端）：不传任何
+        // 窗口参数，让 Trae 按 window.startupWindowType 决定打开 Agent 还是 IDE 窗口；
+        // 显式 --new-window 会绕过该设置直接打开 IDE 窗口。
         if use_new_window {
             cmd.arg("--new-window");
-        } else {
-            cmd.arg("--reuse-window");
         }
         for arg in extra_args {
             let trimmed = arg.trim();
@@ -1691,10 +1738,10 @@ pub fn start_trae_platform_with_args_with_new_window(
                 .stderr(Stdio::null());
         }
         cmd.arg("--user-data-dir").arg(target);
+        // use_new_window=false 表示冷启动：不传窗口参数，让 Trae 按
+        // window.startupWindowType 决定打开 Agent 还是 IDE 窗口。
         if use_new_window {
             cmd.arg("--new-window");
-        } else {
-            cmd.arg("--reuse-window");
         }
         for arg in extra_args {
             let trimmed = arg.trim();
@@ -1867,10 +1914,11 @@ pub fn start_trae_platform_default_with_args_with_new_window(
         } else {
             cmd.creation_flags(0x08000000);
         }
+        // use_new_window=false 表示冷启动（切号流程会先关闭客户端）：不传任何窗口
+        // 参数，让 Trae 按 window.startupWindowType 决定打开 Agent 还是 IDE 窗口；
+        // 显式 --new-window 会绕过该设置直接打开 IDE 窗口。
         if use_new_window {
             cmd.arg("--new-window");
-        } else {
-            cmd.arg("--reuse-window");
         }
         for arg in extra_args {
             let trimmed = arg.trim();
@@ -1897,10 +1945,10 @@ pub fn start_trae_platform_default_with_args_with_new_window(
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
         }
+        // use_new_window=false 表示冷启动：不传窗口参数，让 Trae 按
+        // window.startupWindowType 决定打开 Agent 还是 IDE 窗口。
         if use_new_window {
             cmd.arg("--new-window");
-        } else {
-            cmd.arg("--reuse-window");
         }
         for arg in extra_args {
             let trimmed = arg.trim();

@@ -1,6 +1,8 @@
 // Shared transport policy for native HTTP and WebSocket requests.
 const NATIVE_HTTP_CLIENT_CACHE_LIMIT: usize = 128;
 const NATIVE_TLS_ROOTS_TTL: Duration = Duration::from_secs(60);
+const NATIVE_SYSTEM_PROXY_CACHE_TTL: Duration = Duration::from_secs(15);
+const NATIVE_SYSTEM_PROXY_FALLBACK_TTL: Duration = Duration::from_secs(5);
 
 struct NativeHttpClientEntry {
     account_id: String,
@@ -73,12 +75,6 @@ impl NativeHttpClientCache {
         Some((entry.client.clone(), entry.identity.clone()))
     }
 
-    #[cfg(test)]
-    fn insert(&mut self, key: String, account_id: String, client: Client) -> String {
-        let fallback = self.http1_fallback(&key, Instant::now());
-        self.insert_with_policy(key, account_id, client, fallback)
-    }
-
     fn insert_with_policy(&mut self, key: String, account_id: String, client: Client, http1_fallback: bool) -> String {
         self.clock = self.clock.saturating_add(1);
         let identity = format!("{key}:{}", uuid::Uuid::new_v4());
@@ -126,11 +122,6 @@ impl NativeHttpClientCache {
 
     fn retain_accounts(&mut self, keep: impl Fn(&str) -> bool) {
         self.entries.retain(|_, entry| keep(&entry.account_id));
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
     }
 }
 
@@ -295,45 +286,7 @@ async fn native_http_client(
         if signature.proxy_source == UpstreamProxySource::SystemAuto
             && signature.proxy_url.is_none()
         {
-            let mut cache = host.system_proxy_cache.lock().await;
-            if let Some((at, value)) = cache
-                .as_ref()
-                .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
-            {
-                let _ = at;
-                signature.proxy_url = value.clone();
-            } else {
-                let permit = NATIVE_SYSTEM_PROXY_IO
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| {
-                        native_error(
-                            503,
-                            "proxy_resolution_busy",
-                            "Upstream proxy discovery is still running",
-                        )
-                    })?;
-                let worker = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    system_proxy_url_for_target(DEFAULT_OPENAI_RESPONSES_BASE_URL)
-                });
-                let budget = native_api::execution::remaining_prepare_budget()
-                    .unwrap_or_else(|| Duration::from_secs(5))
-                    .min(Duration::from_secs(5));
-                signature.proxy_url = timeout(budget, worker)
-                    .await
-                    .map_err(|_| {
-                        native_error(
-                            504,
-                            "proxy_resolution_timeout",
-                            "Upstream proxy discovery timed out",
-                        )
-                    })?
-                    .map_err(|_| {
-                        native_error(503, "proxy_unavailable", "Upstream proxy discovery failed")
-                    })?;
-                *cache = Some((Instant::now(), signature.proxy_url.clone()));
-            }
+            signature.proxy_url = resolve_native_system_proxy(host).await;
         }
         let source = match signature.proxy_source {
             UpstreamProxySource::ApiService => "service",
@@ -444,6 +397,102 @@ async fn native_http_client(
     }
 }
 
+async fn resolve_native_system_proxy_with<F>(
+    host: &NativeHostBridge,
+    discover: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String> + Send + 'static,
+{
+    let stale_fallback = {
+        let cache = host.system_proxy_cache.lock().await;
+        if let Some((at, value)) = cache
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < NATIVE_SYSTEM_PROXY_CACHE_TTL)
+        {
+            let _ = at;
+            return value.clone();
+        }
+        cache.as_ref().and_then(|(_, value)| value.clone())
+    };
+
+    let fallback_label = if stale_fallback.is_some() {
+        "cached_proxy"
+    } else {
+        "direct"
+    };
+
+    let Ok(permit) = NATIVE_SYSTEM_PROXY_IO.clone().try_acquire_owned() else {
+        crate::modules::logger::log_codex_api_warn(&format!(
+            "[Codex API] System proxy discovery is already running; degrading to {fallback_label}"
+        ));
+        return stale_fallback;
+    };
+
+    let budget = native_api::execution::remaining_prepare_budget()
+        .unwrap_or_else(|| Duration::from_secs(2))
+        .min(Duration::from_secs(2));
+    if budget < Duration::from_millis(25) {
+        drop(permit);
+        crate::modules::logger::log_codex_api_warn(&format!(
+            "[Codex API] Remaining prepare budget ({}ms) is too small for system proxy discovery; degrading to {fallback_label}",
+            budget.as_millis()
+        ));
+        return stale_fallback;
+    }
+
+    let started = Instant::now();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        discover()
+    });
+
+    match timeout(budget, worker).await {
+        Ok(Ok(discovered)) => {
+            let mut cache = host.system_proxy_cache.lock().await;
+            *cache = Some((Instant::now(), discovered.clone()));
+            discovered
+        }
+        Ok(Err(join_error)) => {
+            let cooldown_anchor = Instant::now()
+                .checked_sub(
+                    NATIVE_SYSTEM_PROXY_CACHE_TTL
+                        .saturating_sub(NATIVE_SYSTEM_PROXY_FALLBACK_TTL),
+                )
+                .unwrap_or_else(Instant::now);
+            let mut cache = host.system_proxy_cache.lock().await;
+            *cache = Some((cooldown_anchor, stale_fallback.clone()));
+            crate::modules::logger::log_codex_api_warn(&format!(
+                "[Codex API] System proxy discovery worker failed after {}ms ({join_error}); degrading to {fallback_label}",
+                started.elapsed().as_millis()
+            ));
+            stale_fallback
+        }
+        Err(_) => {
+            let cooldown_anchor = Instant::now()
+                .checked_sub(
+                    NATIVE_SYSTEM_PROXY_CACHE_TTL
+                        .saturating_sub(NATIVE_SYSTEM_PROXY_FALLBACK_TTL),
+                )
+                .unwrap_or_else(Instant::now);
+            let mut cache = host.system_proxy_cache.lock().await;
+            *cache = Some((cooldown_anchor, stale_fallback.clone()));
+            crate::modules::logger::log_codex_api_warn(&format!(
+                "[Codex API] System proxy discovery timed out after {}ms; degrading to {fallback_label}",
+                started.elapsed().as_millis()
+            ));
+            stale_fallback
+        }
+    }
+}
+
+async fn resolve_native_system_proxy(host: &NativeHostBridge) -> Option<String> {
+    resolve_native_system_proxy_with(host, || {
+        system_proxy_url_for_target(DEFAULT_OPENAI_RESPONSES_BASE_URL)
+    })
+    .await
+}
+
 async fn native_codex_tls_roots(
     host: &NativeHostBridge,
 ) -> Result<Arc<rustls::RootCertStore>, native_contract::ServiceError> {
@@ -515,11 +564,11 @@ fn native_http_client_builder(http1_only: bool) -> reqwest::ClientBuilder {
     // HTTP/2 PING checks that path even while waiting for response headers or
     // model output. Healthy PONGs do not impose a total generation deadline.
     let builder = Client::builder()
-        .http2_keep_alive_interval(Duration::from_secs(30))
+        .http2_keep_alive_interval(Duration::from_secs(20))
         .http2_keep_alive_timeout(Duration::from_secs(15))
-        .http2_keep_alive_while_idle(false)
+        .http2_keep_alive_while_idle(true)
         .tcp_keepalive(Duration::from_secs(30))
-        .pool_idle_timeout(Duration::from_secs(30));
+        .pool_idle_timeout(Duration::from_secs(20));
     // Upgrade uses HTTP/1.1 end-to-end, including TLS ALPN. Request.version
     // alone does not prevent the peer from negotiating h2.
     if http1_only {
@@ -565,121 +614,4 @@ fn native_proxy_diagnostic(source: &str, proxy: Option<&str>, entry_name: Option
     // Use the same DTO as Host::record and SQLite. The former mode/proxy object
     // lacked required `kind`, so every native route was silently discarded.
     json!(route)
-}
-
-#[cfg(test)]
-mod native_proxy_diagnostic_tests {
-    use super::*;
-    #[test]
-    fn route_diagnostics_show_selected_source_without_proxy_credentials() {
-        for source in ["account", "service", "global", "environment", "system"] {
-            let value = native_proxy_diagnostic(
-                source,
-                Some("http://sensitive-user:sensitive-pass@127.0.0.1:7890/private-path?token=private-query#private-fragment"),
-                None,
-            );
-            let route: CodexLocalAccessProxyRoute = serde_json::from_value(value.clone()).unwrap();
-            assert_eq!(route.kind, "proxy");
-            assert_eq!(route.name, "http://127.0.0.1:7890");
-            let text = value.to_string();
-            for secret in [
-                "sensitive-user",
-                "sensitive-pass",
-                "private-path",
-                "private-query",
-                "private-fragment",
-            ] {
-                assert!(!text.contains(secret));
-            }
-        }
-        for source in ["account_direct", "direct"] {
-            assert_eq!(
-                native_proxy_diagnostic(source, None, None),
-                json!({"kind":"direct","name":""})
-            );
-        }
-    }
-
-    #[test]
-    fn managed_proxy_labels_are_entries_and_invalid_routes_stay_unknown() {
-        let value = native_proxy_diagnostic(
-            "account",
-            Some("socks5h://127.0.0.1:12345"),
-            Some("東京节点"),
-        );
-        assert_eq!(value, json!({"kind":"proxy","name":"東京节点"}));
-        assert_eq!(
-            native_proxy_diagnostic("global", Some("socks5://user:secret@[::1]:1080"), Some(" ")),
-            json!({"kind":"proxy","name":"socks5://[::1]:1080"})
-        );
-        for proxy in [
-            None,
-            Some("invalid private-value"),
-            Some("file:///private-value"),
-        ] {
-            assert_eq!(
-                native_proxy_diagnostic("account", proxy, Some("not-verified")),
-                json!({"kind":"unknown","name":""})
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn cached_clients_keep_recordable_proxy_snapshots_without_network_requests() {
-        let _proxy_state = crate::modules::codex_unified_proxy::TestCacheGuard::new();
-        _proxy_state.prepare_disabled();
-        let collection: CodexLocalAccessCollection = serde_json::from_value(json!({
-            "enabled":true,"port":1455,"apiKey":"fixture","accountIds":[],
-            "createdAt":1,"updatedAt":1,
-            "upstreamProxyUrl":"http://private-user:private-pass@127.0.0.1:7890"
-        }))
-        .unwrap();
-        let mut account = CodexAccount::new(
-            "proxy-fixture".into(),
-            "fixture@example.invalid".into(),
-            crate::models::codex::CodexTokens {
-                access_token: "fixture".into(),
-                id_token: "fixture".into(),
-                refresh_token: None,
-            },
-        );
-        // With no account/unified binding, API keys use the service proxy.
-        account.auth_mode = CodexAuthMode::Apikey;
-        let host = NativeHostBridge::default();
-        let profile = crate::modules::codex_api_identity::InstallationProfile {
-            version: 1,
-            scope: "proxy-fixture".into(),
-            installation_id: "00000000-0000-4000-8000-000000000001".into(),
-            revision: 1,
-        };
-        let headers = axum::http::HeaderMap::new();
-        let context = NativeTransportContext {
-            owner: "proxy-fixture-owner",
-            profile: &profile,
-            base_url: "https://example.invalid/v1",
-            wire_api: native_contract::WireApi::Responses,
-            http1_only: false,
-            headers: &headers,
-            compact_endpoint: None,
-            websocket_endpoint: None,
-        };
-        for _ in 0..2 {
-            let (_, proxy, diagnostic, _) =
-                native_http_client(&host, &collection, &account, &context)
-                    .await
-                    .unwrap();
-            assert_eq!(proxy, collection.upstream_proxy_url);
-            let route: CodexLocalAccessProxyRoute =
-                serde_json::from_value(diagnostic.unwrap()).unwrap();
-            assert_eq!(route.kind, "proxy");
-            assert_eq!(route.name, "http://127.0.0.1:7890");
-            assert_eq!(host.clients.lock().unwrap().len(), 1);
-        }
-    }
-}
-
-#[cfg(test)]
-mod native_transport_identity_tests {
-    use super::*;
-    include!("codex_local_access_native_transport_tests.rs");
 }

@@ -1,5 +1,28 @@
 import { isOpenAIOfficialUsageAccount } from "../utils/openaiOfficialUsage";
 
+export interface CodexWorkbuddyDelegateModel {
+  id: string;
+  name: string;
+}
+
+export interface CodexWorkbuddyDelegateCatalog {
+  models: CodexWorkbuddyDelegateModel[];
+  currentModelId: string;
+  reasoningEfforts: string[];
+  currentReasoningEffort?: string | null;
+}
+
+export interface CodexWorkbuddyDelegateProfile {
+  id: string;
+  apiKeyId: string;
+  workbuddyAccountId: string;
+  profileDir: string;
+  publicModel: string;
+  modelId: string;
+  reasoningEffort: string;
+  launchCommand: string;
+}
+
 export type CodexApiProviderMode = "openai_builtin" | "custom";
 export type CodexProviderWireApi = "responses" | "chat_completions" | "anthropic";
 
@@ -114,6 +137,9 @@ export interface CodexAccount {
   api_image_generation_account_ids?: string[] | null;
   api_image_generation_account_models?: Record<string, string> | null;
   bound_oauth_account_id?: string | null;
+  /** Linked provider account reference only; never contains the source credentials. */
+  api_credential_kind?: string | null;
+  api_credential_ref?: string | null;
   /** Grok 供应商账号绑定的 Grok 平台账号 ID：上游凭据来自该 Grok 账号（OAuth）。 */
   upstream_grok_account_id?: string | null;
   user_id?: string;
@@ -140,7 +166,7 @@ export interface CodexAccount {
   egress_proxy_disabled?: boolean;
   egress_proxy_client_defaults?: boolean;
   /** Backend-provided safe proxy metadata; never contains credentials. */
-  egress_proxy?: { protocol: string; server?: string; port?: number; name?: string; sourceName?: string; sourceId?: string; itemId?: string; groupId?: string | null; selectedName?: string | null; selections?: Record<string, string> } | null;
+  egress_proxy?: { protocol: string; server?: string; port?: number; name?: string; sourceName?: string; sourceId?: string; itemId?: string; groupId?: string | null; selectedName?: string | null; selections?: Record<string, string>; hasAuth?: boolean } | null;
   /** Legacy import/export metadata; no longer changes outgoing requests. */
   codex_fingerprint_mode?: CodexFingerprintMode;
   /** Legacy backup metadata; no longer restricts clients or reaches the sidecar. */
@@ -301,6 +327,15 @@ export interface CodexResetCreditsSnapshot {
   credits: CodexResetCredit[];
   next_expires_at?: number;
 }
+
+export interface CodexResetCreditConfirmation {
+  snapshot: CodexResetCreditsSnapshot | null;
+  credit_ids: string[];
+  retry: boolean;
+  confirmed_card: { expires_at: number | null } | null;
+}
+
+export type CodexResetRedemptionOutcome = 'redeemed' | 'creditUnavailable' | 'selectionChanged' | 'receiptMismatch';
 
 const COCKPIT_API_BASE_URL = "https://chongcodex.cn/v1";
 
@@ -570,6 +605,9 @@ export interface CodexSessionUsageRequest extends CodexSessionUsageCursor {
   cachedInputTokens: number;
   outputTokens: number;
   estimatedCostUsd: number | null;
+  firstResponseMs?: number | null;
+  outputGenerationMs?: number | null;
+  tokensPerSecond?: number | null;
 }
 
 export interface CodexSessionUsagePage {
@@ -586,6 +624,7 @@ export interface CodexSessionUsageReport {
   modelOptions: CodexSessionUsageInstanceOption[];
   projectOptions: CodexSessionUsageInstanceOption[];
   byDay: CodexSessionUsageBreakdownRow[];
+  byHour?: CodexSessionUsageBreakdownRow[];
   instances: CodexSessionUsageInstanceOption[];
   fromTimestamp?: number | null;
   toTimestamp?: number | null;

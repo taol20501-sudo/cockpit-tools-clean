@@ -19,14 +19,29 @@ pub(crate) mod provider_index_maintenance;
 pub(crate) mod checkin_state_store;
 pub(crate) mod usage_rollup;
 pub mod announcement;
+pub mod apikey_fun_gemini_cli;
 pub mod apikey_fun_links;
 pub(crate) mod apikey_fun_vault;
+pub(crate) mod antigravity_background;
+pub(crate) mod antigravity_background_quota_refresh;
+pub(crate) mod antigravity_cli_install;
+mod antigravity_cli_quota;
+pub(crate) mod antigravity_composer_status;
 pub mod antigravity_credential;
+pub mod antigravity_ssh;
+#[cfg(windows)]
+pub(crate) mod antigravity_standalone_acp;
 pub mod antigravity_legacy_instance;
+#[cfg(target_os = "windows")]
+pub(crate) mod antigravity_desktop_isolation;
 pub mod antigravity_paths;
+pub mod antigravity_proxy;
+pub(crate) mod platform_account_proxy;
 pub(crate) mod antigravity_shared_switch;
 pub mod antigravity_switch_history;
 pub mod antigravity_token_usage;
+pub(crate) mod account_usage_attribution;
+pub(crate) mod app_cdp;
 pub mod app_lifecycle;
 #[cfg(target_os = "macos")]
 pub mod app_presence;
@@ -42,16 +57,26 @@ pub mod claude_desktop_gateway;
 pub(crate) mod claude_desktop_gateway_config;
 pub mod claude_instance;
 pub mod client_version;
+pub(crate) mod client_initialization;
 pub mod codebuddy_account;
 pub(crate) mod codebuddy_cli;
 pub mod codebuddy_cn_account;
+#[path = "../../../crates/cockpit-core/src/modules/codebuddy_cli_auth.rs"]
+pub mod codebuddy_cli_auth;
 pub mod codebuddy_cn_instance;
 pub mod codebuddy_cn_oauth;
+#[path = "../../../crates/cockpit-core/src/modules/codebuddy_ext_session.rs"]
+pub mod codebuddy_ext_session;
+#[path = "../../../crates/cockpit-core/src/modules/codebuddy_inject.rs"]
+pub mod codebuddy_inject;
+#[path = "../../../crates/cockpit-core/src/modules/inject_confirm_token.rs"]
+pub mod inject_confirm_token;
 pub mod codebuddy_instance;
 pub mod codebuddy_oauth;
 pub mod codebuddy_session;
 pub mod codebuddy_session_transfer;
 pub mod codex_account;
+pub(crate) mod codex_workbuddy_models;
 pub mod codex_device_restrictions;
 pub mod chatgpt_plan;
 pub mod chatgpt_plan_service;
@@ -74,6 +99,7 @@ pub(crate) mod codex_app_enhancements;
 pub(crate) mod codex_cli_daemon;
 pub mod codex_auth_diagnostic;
 pub mod codex_config_format;
+pub(crate) mod codex_guardian_budget_repair;
 pub mod codex_instance;
 pub mod codex_profile_copy;
 pub mod codex_local_access;
@@ -84,6 +110,7 @@ pub(crate) mod codex_continuity_worker;
 pub mod codex_api_identity;
 pub mod codex_managed_model_catalog_version;
 pub mod codex_oauth;
+pub mod authorization_browser;
 pub(crate) mod codex_provider_protocol;
 pub(crate) mod codex_provider_discovered_models;
 pub mod codex_pelican;
@@ -105,7 +132,6 @@ pub(crate) mod codex_session_display;
 pub mod codex_session_file_time;
 pub(crate) mod codex_session_import_paths;
 pub mod codex_session_history_sanitize;
-pub mod codex_session_rollout_sanitize;
 pub mod codex_session_manager;
 pub(crate) mod codex_session_resume;
 pub mod codex_session_usage;
@@ -134,6 +160,24 @@ pub mod deferred_account_rewrite;
 pub mod diagnostics;
 pub mod external_import;
 pub mod floating_card_window;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_account;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_client;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_crypto;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_notes;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_oauth;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_recycle_bin;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_switch;
+#[cfg(target_os = "macos")]
+pub mod gemini_desktop_usage;
+#[cfg(all(target_os = "macos", test))]
+pub(crate) mod gemini_desktop_windows_web;
 pub mod github_copilot_account;
 pub mod github_copilot_instance;
 pub mod github_copilot_oauth;
@@ -144,9 +188,12 @@ pub mod grok_oauth;
 pub mod group_settings;
 pub mod hermes_auth;
 pub mod i18n;
+#[path = "../../../crates/cockpit-core/src/modules/jetbrains_inject.rs"]
+pub mod jetbrains_inject;
 pub mod import;
 pub mod instance;
 pub mod instance_storage_cleanup;
+pub mod storage_overview;
 pub mod instance_directory_ownership;
 #[path = "../../../crates/cockpit-core/src/modules/instance_registry.rs"]
 pub(crate) mod instance_registry;
@@ -178,32 +225,49 @@ pub mod provider_token_keeper;
 pub mod qoder_account;
 #[path = "../../../crates/cockpit-core/src/modules/qoder_channel.rs"]
 mod qoder_channel;
+#[path = "../../../crates/cockpit-core/src/modules/qoder_cn_account.rs"]
+pub mod qoder_cn_account;
 #[path = "../../../crates/cockpit-core/src/modules/qoder_identity.rs"]
 mod qoder_identity;
 pub mod qoder_instance;
+pub mod qoder_native;
+pub(crate) mod qoder_cn_clients;
+#[path = "../../../crates/cockpit-core/src/modules/qoder_native_profile.rs"]
+pub(crate) mod qoder_native_profile;
 #[path = "../../../crates/cockpit-core/src/modules/qoder_oauth.rs"]
 pub mod qoder_oauth;
 #[path = "../../../crates/cockpit-core/src/modules/qoder_paths.rs"]
 pub(crate) mod qoder_paths;
+pub mod qoder_quota_alert;
 pub mod quota;
 pub mod quota_cache;
 pub(crate) mod platform_quota_history;
 pub mod remote_config;
+#[path = "../../../crates/cockpit-core/src/modules/epoch_time.rs"]
+pub(crate) mod epoch_time;
 pub mod secure_account_storage;
 #[path = "../../../crates/cockpit-core/src/modules/account_file_crypto.rs"]
 mod account_file_crypto;
 pub mod sponsor_route_sync;
 pub mod ssh_server;
+mod ssh_server_desktop_state;
 mod ssh_server_identity;
 pub mod sync_settings;
-#[cfg(test)]
-pub mod test_support;
+pub mod t3code_account;
+pub mod t3code_app_injection;
+pub mod t3code_native_settings;
+pub mod t3code_privacy;
+pub mod t3code_instance;
+pub mod t3code_provider_bindings;
+pub mod t3code_usage;
 pub mod trae_account;
 pub mod trae_auto_checkin;
 pub mod trae_instance;
 pub mod trae_oauth;
 pub mod trae_session_transfer;
 pub mod tray;
+#[cfg(target_os = "macos")]
+mod tray_gemini_desktop;
 pub mod tray_layout;
 pub mod ui_preferences;
 pub mod update_checker;
@@ -211,6 +275,7 @@ pub mod user_memory;
 pub mod vscode_inject;
 pub mod vscode_paths;
 pub mod wakeup;
+pub mod wakeup_failure_alerts;
 pub mod wakeup_gateway;
 pub mod wakeup_history;
 pub(crate) mod wakeup_history_store;
@@ -236,10 +301,12 @@ pub(crate) mod workbuddy_auth_crypto;
 pub mod workbuddy_auto_checkin;
 pub mod workbuddy_instance;
 pub mod workbuddy_oauth;
+pub mod workbuddy_log_limits;
 pub mod workbuddy_model_probe;
 pub mod workbuddy_session_transfer;
 mod workbuddy_workspace_rebind;
 pub mod workbuddy_webview;
+pub mod wxide_oauth;
 pub mod zcode_account;
 pub mod zcode_instance;
 pub mod zcode_oauth;

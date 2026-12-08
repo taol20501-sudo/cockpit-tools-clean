@@ -29,9 +29,13 @@ import {
   buildClaudeAccountPresentation, buildCodebuddyAccountPresentation, buildCursorAccountPresentation,
   buildGitHubCopilotAccountPresentation, buildKiroAccountPresentation, buildTraeAccountPresentation,
   buildWindsurfAccountPresentation, buildWorkbuddyAccountPresentation, buildZcodeAccountPresentation,
+  buildT3codeAccountPresentation,
 } from '../presentation/platformAccountPresentation';
 import { getQoderPlanBadge, resolveQoderPlanBadgeClass, type QoderAccount } from '../types/qoder';
 import { getGrokPlanBadge, getGrokPlanBadgeClass, type GrokAccount } from '../types/grok';
+import type { GeminiDesktopAccount } from '../types/geminiDesktop';
+import { getGeminiAccountIdentity, presentGeminiAccount } from '../presentation/geminiAccountPresentation';
+import '../pages/GeminiDesktopPage.css';
 import { getZedPlanBadge, getZedPlanTone, type ZedAccount } from '../types/zed';
 import { getMinimaxCodePlanBadge, type MinimaxCodeAccount } from '../types/minimaxCode';
 import { SingleSelectDropdown } from './SingleSelectDropdown';
@@ -545,7 +549,7 @@ export const AccountGroupModal = ({
                           <button className="group-action-btn" disabled={busy} title={t('common.confirm')} onClick={() => handleQuotaCustomApply(group)}>✓</button>
                           <button className="group-action-btn" disabled={busy} title={t('common.cancel')} onClick={() => { clearErrors(); setQuotaCustomModeId(null); }}>✗</button>
                         </div>
-                      ) : <SingleSelectDropdown className="group-quota-dropdown" menuClassName="group-quota-dropdown-menu"
+                      ) : <SingleSelectDropdown variant="compact" className="group-quota-dropdown" menuClassName="group-quota-dropdown-menu"
                         value={quotaValue} options={quotaOptions} disabled={busy || loading || loadFailed || deleteConfirmId === group.id}
                         ariaLabel={t('accounts.groups.quotaRefresh')} menuWidth={168} menuMaxHeight={260}
                         onChange={(value) => handleQuotaSelectChange(group, value)} />}
@@ -603,6 +607,7 @@ export interface UniversalGroupAccountPickerModalProps {
 }
 
 const groupAccountPresentations = {
+  gemini_desktop: presentGeminiAccount,
   claude_manager: buildClaudeAccountPresentation,
   github_copilot: buildGitHubCopilotAccountPresentation,
   windsurf: buildWindsurfAccountPresentation,
@@ -618,6 +623,7 @@ const groupAccountPresentations = {
   workbuddy_ai: (...[account, t]: Parameters<typeof buildWorkbuddyAccountPresentation>) =>
     buildWorkbuddyAccountPresentation(account, t, false, true),
   zcode: buildZcodeAccountPresentation,
+  t3code: buildT3codeAccountPresentation,
 };
 
 export function UniversalGroupAccountPickerModal({
@@ -631,7 +637,7 @@ export function UniversalGroupAccountPickerModal({
 }: UniversalGroupAccountPickerModalProps) {
   const { t } = useTranslation();
   useEscClose(isOpen, onClose);
-  const preservePlanText = ['cursor', 'windsurf', 'qoder', 'grok'].includes(platform) || platform.startsWith('trae');
+  const preservePlanText = ['cursor', 'windsurf', 'qoder', 'qoder_cn', 'grok'].includes(platform) || platform.startsWith('trae');
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [saving, setSaving] = useState(false);
@@ -659,16 +665,15 @@ export function UniversalGroupAccountPickerModal({
   const visibleAccounts = useMemo(() => {
     if (!targetGroup) return [];
     const queryText = query.trim().toLowerCase();
-    let next = [...accounts].sort((a, b) => {
-      const aName = (a.email || a.name || a.id || '').toLowerCase();
-      const bName = (b.email || b.name || b.id || '').toLowerCase();
-      return aName.localeCompare(bName);
-    });
+    const getIdentity = (account: typeof accounts[number]) => platform === 'gemini_desktop'
+      ? getGeminiAccountIdentity(account as GeminiDesktopAccount) || account.id
+      : account.email || account.name || account.id;
+    const next = [...accounts].sort((a, b) => getIdentity(a).toLowerCase().localeCompare(getIdentity(b).toLowerCase()));
 
     if (!queryText) return next;
 
     return next.filter((account) => {
-      const email = (account.email || '').toLowerCase();
+      const email = getIdentity(account).toLowerCase();
       const name = (account.name || account.displayName || account.username || '').toLowerCase();
       const groupNames = (groupsByAccountId.get(account.id) || [])
         .map((g) => g.name.toLowerCase())
@@ -680,7 +685,7 @@ export function UniversalGroupAccountPickerModal({
         groupNames.includes(queryText)
       );
     });
-  }, [accounts, groupsByAccountId, query, targetGroup]);
+  }, [accounts, groupsByAccountId, platform, query, targetGroup]);
 
   const selectedVisibleCount = useMemo(
     () =>
@@ -816,10 +821,11 @@ export function UniversalGroupAccountPickerModal({
                   .find((value): value is string => typeof value === 'string' && value.trim() !== '')?.trim();
                 const present = groupAccountPresentations[platform as keyof typeof groupAccountPresentations];
                 const presentation = present?.(account as never, t);
+                if (platform === 'gemini_desktop' && presentation) displayName = presentation.displayName;
                 const badge = platform === 'antigravity' ? getAntigravityTierBadge(account.quota)
                   : presentation ? { label: presentation.planLabel, className: presentation.planClass }
                   : { label: rawPlan ?? t('common.unknown'), className: rawPlan ? 'plan-badge-default' : 'unknown' };
-                if (platform === 'qoder') {
+                if (platform === 'qoder' || platform === 'qoder_cn') {
                   badge.label = getQoderPlanBadge(account as QoderAccount);
                   badge.className = resolveQoderPlanBadgeClass(badge.label);
                 } else if (platform === 'grok') {
@@ -850,7 +856,10 @@ export function UniversalGroupAccountPickerModal({
                       </span>
                       <div className="group-account-meta">
                         {platform === 'codex' ? <CodexAccountPlanBadge account={account as CodexAccount} /> : (
-                          <span className={`tier-badge ${badge.className} ${platform === 'antigravity' ? 'group-account-tier-badge' : 'account-picker-plan'}${preservePlanText ? ' raw-value' : ''}`}>
+                          <span
+                            className={`tier-badge ${badge.className} ${platform === 'antigravity' ? 'group-account-tier-badge' : 'account-picker-plan'}${preservePlanText ? ' raw-value' : ''}`}
+                            title={('rawTier' in badge && badge.rawTier) || badge.label}
+                          >
                             {badge.label}
                           </span>
                         )}

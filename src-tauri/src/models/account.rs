@@ -2,6 +2,10 @@ use super::{quota::QuotaData, token::TokenData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+#[path = "../../../crates/cockpit-core/src/models/antigravity_agy_quota.rs"]
+mod agy_quota;
+pub(crate) use agy_quota::{AgyQuotaCheck, AgyQuotaError};
+
 /// 账号数据结构
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Account {
@@ -49,12 +53,21 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_error: Option<QuotaErrorInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_quota_check: Option<AgyQuotaCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_updated_at: Option<i64>,
     pub created_at: i64,
     pub last_used: i64,
     /// Last successful credential switch; absent for historical/imported accounts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_switched_at: Option<i64>,
+    /// Changes when a removed account is imported again or restored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) storage_generation: Option<String>,
+    /// Legacy Antigravity exit URL (may contain credentials). Never serialized to IPC, exports or
+    /// websocket clients; only `modules::account::storage_value` writes it into the encrypted file.
+    #[serde(default, skip_serializing)]
+    pub egress_proxy_url: Option<String>,
 }
 
 impl Account {
@@ -62,6 +75,7 @@ impl Account {
         let now = chrono::Utc::now().timestamp();
         Self {
         last_switched_at: None,
+            egress_proxy_url: None,
             id,
             email,
             name: None,
@@ -80,9 +94,11 @@ impl Account {
             disabled_at: None,
             protected_models: HashSet::new(),
             quota_error: None,
+            agy_quota_check: None,
             usage_updated_at: None,
             created_at: now,
             last_used: now,
+            storage_generation: Some(uuid::Uuid::new_v4().to_string()),
         }
     }
 
@@ -90,7 +106,18 @@ impl Account {
         self.last_used = chrono::Utc::now().timestamp();
     }
 
-    pub fn update_quota(&mut self, quota: QuotaData) {
+    pub fn update_quota(&mut self, mut quota: QuotaData) {
+        let is_known_tier = |tier: &String| {
+            let tier = tier.trim();
+            !tier.is_empty() && !tier.eq_ignore_ascii_case("unknown")
+        };
+        quota.subscription_tier = quota.subscription_tier.filter(is_known_tier).or_else(|| {
+            self.quota
+                .as_ref()?
+                .subscription_tier
+                .clone()
+                .filter(is_known_tier)
+        });
         self.quota = Some(quota);
     }
 

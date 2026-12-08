@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { emitAccountsChanged } from "../utils/accountSyncEvents";
 import { CODEX_PATH_RECOVERY_CANCELLED, codexPathRecoveryKey, withCodexPathRecovery } from "../stores/useCodexPathRecoveryStore";
 import type {
   CodexLocalAccessChatMessage,
@@ -12,6 +13,7 @@ import type {
   CodexLocalAccessAccountWindowStats,
   CodexLocalAccessModelPricing,
   CodexLocalAccessOAuthQuotaReserve,
+  CodexLocalAccessQuotaFloors,
   CodexLocalAccessPortCleanupResult,
   CodexLocalAccessRequestLogQuery,
   CodexLocalAccessRequestDetail,
@@ -50,13 +52,20 @@ export async function getCodexLocalAccessState(): Promise<CodexLocalAccessState>
   return await invoke("codex_local_access_get_state");
 }
 
-export function refreshCodexModelData(): Promise<{
+interface CodexModelDataRefreshReport {
   modelsUpdated: boolean;
   pricesUpdated: boolean;
   modelError: string | null;
   priceError: string | null;
-}> {
-  return invoke("codex_local_access_refresh_model_data");
+  workbuddyError?: string | null;
+}
+
+export async function refreshCodexModelData(): Promise<CodexModelDataRefreshReport> {
+  const result = await invoke<CodexModelDataRefreshReport>("codex_local_access_refresh_model_data");
+  // Some providers can succeed even when another fails. Reload the saved
+  // directories in either case instead of leaving the account editor stale.
+  await emitAccountsChanged({ platformId: "codex", reason: "model-catalog-refresh" });
+  return result;
 }
 
 export async function saveCodexLocalAccessAccounts(
@@ -282,9 +291,23 @@ export async function updateCodexLocalAccessAccountModelRules(
 
 export function updateCodexLocalAccessAccountQuotaFloor(
   accountId: string,
-  minimumRemainingPercent: number | null,
+  floors: CodexLocalAccessQuotaFloors,
 ): Promise<CodexLocalAccessState> {
-  return invoke("codex_local_access_update_account_quota_floor", { accountId, minimumRemainingPercent });
+  return invoke("codex_local_access_update_account_quota_floor", { accountId, floors });
+}
+
+export function updateCodexLocalAccessAccountSpeed(
+  accountId: string,
+  speed: 'standard' | 'fast' | 'ultrafast' | null,
+): Promise<CodexLocalAccessState> {
+  return invoke("codex_local_access_update_account_speed", { accountId, speed });
+}
+
+export function updateCodexLocalAccessAccountConcurrencyLimit(
+  accountId: string,
+  maxConcurrency: number | null,
+): Promise<CodexLocalAccessState> {
+  return invoke("codex_local_access_update_account_concurrency_limit", { accountId, maxConcurrency });
 }
 
 export async function updateCodexLocalAccessModelRules(
@@ -585,14 +608,6 @@ export interface CodexOverloadAttempt {
   timestamp: number;
   outcome?: 'recovered' | 'cancelled' | 'failed';
   finalAccountId?: string;
-}
-
-export function getCodexOverloadStatus(): Promise<{ enabled: boolean; activeRequests: number }> {
-  return invoke('codex_local_access_get_overload_status');
-}
-
-export function updateCodexOverloadRetry(enabled: boolean): Promise<boolean> {
-  return invoke('codex_local_access_update_overload_retry', { enabled });
 }
 
 export function queryCodexOverloadCounts(startAt: number, endAt: number): Promise<Record<string, number>> {

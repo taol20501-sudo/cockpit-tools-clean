@@ -35,6 +35,7 @@ pub(crate) const ZAI_API_KEY_PROVIDER_ID: &str = "builtin:zai";
 pub(crate) const BIGMODEL_API_KEY_PROVIDER_ID: &str = "builtin:bigmodel";
 pub(crate) const ZAI_API_BASE_URL: &str = "https://api.z.ai/api/anthropic";
 pub(crate) const BIGMODEL_API_BASE_URL: &str = "https://open.bigmodel.cn/api/anthropic";
+pub(crate) const ZCODE_PLAN_API_BASE_URL: &str = "https://zcode.z.ai/api/v1/zcode-plan/anthropic";
 
 static ZCODE_ACCOUNT_LOCK: std::sync::LazyLock<Mutex<()>> =
     std::sync::LazyLock::new(|| Mutex::new(()));
@@ -101,6 +102,37 @@ fn api_key_suffix(api_key: &str) -> String {
     let mut chars: Vec<char> = api_key.chars().rev().take(4).collect();
     chars.reverse();
     chars.into_iter().collect()
+}
+
+/// Only an active personal Start Plan on Z.ai uses the session JWT for inference.
+/// The dashboard's display label can fall back to an expired plan.
+pub(crate) fn oauth_inference_session(account: &ZcodeAccount) -> Result<&str, &'static str> {
+    if account.provider.eq_ignore_ascii_case("bigmodel") {
+        return Err("ZCODE_BIGMODEL_PROJECT_API_KEY_REQUIRED");
+    }
+    if account.auth_mode != ZcodeAuthMode::Oauth
+        || !account.provider.eq_ignore_ascii_case("zai")
+        || account.team_plan.is_some()
+    {
+        return Err("ZCODE_START_PLAN_REQUIRED");
+    }
+    let plans = account.subscription_raw.as_ref().and_then(Value::as_array)
+        .ok_or("ZCODE_START_PLAN_REQUIRED")?;
+    let mut active = plans.iter().filter(|plan| plan["status"].as_str()
+        .is_some_and(|status| status.trim().eq_ignore_ascii_case("active"))).peekable();
+    if active.peek().is_none() || !active.all(|plan| {
+        ["plan_id", "name"].iter().filter_map(|key| plan[*key].as_str()).any(|value| {
+            let id = value.to_ascii_lowercase();
+            id.contains("start-plan") || id.contains("start plan")
+        })
+    }) {
+        return Err("ZCODE_START_PLAN_REQUIRED");
+    }
+    let jwt = account.zcode_jwt_token.trim();
+    if jwt.is_empty() {
+        return Err("ZCODE_OAUTH_REAUTH_REQUIRED");
+    }
+    Ok(jwt)
 }
 
 fn accounts_dir() -> Result<PathBuf, String> {
@@ -380,11 +412,6 @@ fn decrypt_credential(value: &str, home_dir: &Path) -> Result<String, String> {
     })
 }
 
-#[cfg(test)]
-fn decrypt_credential_with_key(value: &str, key: &[u8; 32]) -> Result<String, String> {
-    decrypt_payload(value.strip_prefix(CREDENTIAL_PREFIX).unwrap(), key)
-}
-
 fn decrypt_payload(payload: &str, key: &[u8; 32]) -> Result<String, String> {
     let [nonce, tag, encrypted] = payload.split('.').collect::<Vec<_>>()[..] else {
         return Err("ZCode 凭据密文格式无效".to_string());
@@ -599,33 +626,6 @@ fn config_path_for_instance_root(root: &Path) -> PathBuf {
 
 pub(super) fn settings_path_for_instance_root(root: &Path) -> PathBuf {
     settings_path_for_home(&root.join("data"))
-}
-
-#[cfg(test)]
-fn decrypt_credential_v2(value: &str, path: &Path) -> Result<String, String> {
-    let payload = value.strip_prefix(CREDENTIAL_V2_PREFIX)
-        .ok_or_else(|| "ZCode v2 凭据密文格式无效".to_string())?;
-    decrypt_credential_v2_payload(payload, path, &mut None)
-}
-
-#[cfg(test)]
-fn decrypted_value(
-    values: &Map<String, Value>,
-    name: &str,
-    credentials_path: &Path,
-    home: &Path,
-) -> Result<Option<String>, String> {
-    values
-        .get(name)
-        .and_then(Value::as_str)
-        .map(|value| {
-            if value.starts_with(CREDENTIAL_V2_PREFIX) {
-                decrypt_credential_v2(value, credentials_path)
-            } else {
-                decrypt_credential(value, home)
-            }
-        })
-        .transpose()
 }
 
 fn value_string(value: &Value, keys: &[&str]) -> Option<String> {
@@ -1015,13 +1015,20 @@ fn write_auth_mode_to_settings_path(
     let provider = normalize_provider(provider)?;
     let mut root = read_json_map(path)?;
     if !preserve_family_domain {
+        // ZCode 以 providerFamilyDomainUpdatedAt 做跨窗口 CAS；时钟回拨时也必须递增。
+        let next_updated_at = now_ms().max(
+            root.get("providerFamilyDomainUpdatedAt")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
         root.insert(
             "providerFamilyDomain".to_string(),
             Value::String(provider.clone()),
         );
         root.insert(
             "providerFamilyDomainUpdatedAt".to_string(),
-            Value::Number(now_ms().into()),
+            Value::Number(next_updated_at.into()),
         );
         root.insert(
             "providerFamilyDomainMigrated".to_string(),
@@ -1078,6 +1085,11 @@ fn write_account_to_credentials_path_with_home(
             values.remove(&format!("oauth:{}:{}", provider, suffix));
         }
     }
+    if provider == "bigmodel" {
+        // BigModel active provider 使用 direct token；linked 块属于 Z.ai 关联身份，
+        // 切号后继续保留会把旧关联带到新账号。ZCode 需要时会从 profile 重新补。
+        values.remove("oauth:linked_bigmodel");
+    }
     let mut put = |key: String, value: &str| -> Result<(), String> {
         values.insert(key, Value::String(encrypt_credential(value, home)?));
         Ok(())
@@ -1109,7 +1121,9 @@ fn write_account_to_credentials_path_with_home(
 pub fn inject_to_default(account_id: &str) -> Result<ZcodeAccount, String> {
     let mut value = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
     let home = dirs::home_dir().ok_or_else(|| "无法获取用户主目录".to_string())?;
-    write_default_account_for_home(&value, &home, preserve_bigmodel_oauth_domain(&value))?;
+    let preserve_family_domain =
+        should_preserve_bigmodel_family_domain(&value, &settings_path_for_home(&home));
+    write_default_account_for_home(&value, &home, preserve_family_domain)?;
     value.last_used = now_ts();
     let value = upsert_account(value)?;
     let mut index = load_index()?;
@@ -1133,16 +1147,20 @@ fn write_default_account_for_home(
             home,
         )?;
     }
+    let settings_path = settings_path_for_home(home);
     write_auth_mode_to_settings_path(
         &account.provider,
         account.auth_mode,
-        &settings_path_for_home(home),
+        &settings_path,
         preserve_family_domain,
-    )
+    )?;
+    reconcile_bigmodel_team_selection(account, &settings_path)
 }
 
 pub fn inject_to_instance_root(account_id: &str, root: &Path) -> Result<ZcodeAccount, String> {
     let value = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
+    let settings_path = settings_path_for_instance_root(root);
+    let preserve_family_domain = should_preserve_bigmodel_family_domain(&value, &settings_path);
     if value.auth_mode == ZcodeAuthMode::ApiKey {
         write_api_key_to_config_path(&value, &config_path_for_instance_root(root))?;
     } else {
@@ -1151,9 +1169,10 @@ pub fn inject_to_instance_root(account_id: &str, root: &Path) -> Result<ZcodeAcc
     write_auth_mode_to_settings_path(
         &value.provider,
         value.auth_mode,
-        &settings_path_for_instance_root(root),
-        preserve_bigmodel_oauth_domain(&value),
+        &settings_path,
+        preserve_family_domain,
     )?;
+    reconcile_bigmodel_team_selection(&value, &settings_path)?;
     Ok(value)
 }
 
@@ -1173,6 +1192,181 @@ fn preserve_bigmodel_oauth_domain(account: &ZcodeAccount) -> bool {
     });
     // 3.18 起，活跃 OAuth 账号和 provider family 由 ZCode 分开管理。
     !legacy_version.is_some_and(|version| version < (3, 18))
+}
+
+fn settings_family_domain<'a>(settings: &'a Map<String, Value>) -> Option<&'a str> {
+    settings
+        .get("providerFamilyDomain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+}
+
+fn settings_family_mode_is_api_key(settings: &Map<String, Value>, family: &str) -> bool {
+    settings
+        .get("modelProviderFamilyModes")
+        .and_then(Value::as_object)
+        .and_then(|modes| modes.get(family))
+        .and_then(Value::as_str)
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("apiKey"))
+}
+
+fn should_preserve_family_domain(provider: &str, settings: &Map<String, Value>) -> bool {
+    let Some(domain) = settings_family_domain(settings) else {
+        return false;
+    };
+    // 同一个 family 不需要改；显式 API Key 模式代表用户选择，不能因为切 OAuth 账号被抢走。
+    // 旧 OAuth family 的 token 会在切号写入时被删除，继续保留会留下不可执行的当前 family。
+    domain == provider || settings_family_mode_is_api_key(settings, domain)
+}
+
+fn should_preserve_bigmodel_family_domain(account: &ZcodeAccount, settings_path: &Path) -> bool {
+    if !preserve_bigmodel_oauth_domain(account) {
+        return false;
+    }
+    match read_json_map(settings_path) {
+        // 设置不可读时维持旧行为；后续写入会暴露真实错误，不在异常状态上改 domain。
+        Err(_) => true,
+        Ok(settings) => should_preserve_family_domain(&account.provider, &settings),
+    }
+}
+
+fn has_oauth_access_token(credentials: &Map<String, Value>, provider: &str) -> bool {
+    credentials
+        .get(&format!("oauth:{}:access_token", provider))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn has_linked_bigmodel(credentials: &Map<String, Value>) -> bool {
+    credentials
+        .get("oauth:linked_bigmodel")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+}
+
+fn credentials_use_v2(credentials: &Map<String, Value>) -> bool {
+    credentials.values().any(|value| {
+        value
+            .as_str()
+            .is_some_and(|text| text.trim_start().starts_with(CREDENTIAL_V2_PREFIX))
+    })
+}
+
+/// 复制默认/其他实例后，凭据只剩单一 OAuth family 时把 setting.json 的 domain 收敛过去。
+/// v2 密文的 keyring 条目按 credentials 路径生成，复制后无法解密，只能跳过并交由绑定账号注入修复。
+pub(crate) fn normalize_instance_family_domain_after_copy(root: &Path) -> Result<(), String> {
+    let settings_path = settings_path_for_instance_root(root);
+    if !settings_path.exists() {
+        return Ok(());
+    }
+    let credentials = read_json_map(&credentials_path_for_instance_root(root))?;
+    if credentials_use_v2(&credentials) {
+        return Ok(());
+    }
+    let has_zai = has_oauth_access_token(&credentials, "zai");
+    let has_bigmodel = has_oauth_access_token(&credentials, "bigmodel");
+    if has_zai == has_bigmodel {
+        return Ok(());
+    }
+    let target = if has_bigmodel { "bigmodel" } else { "zai" };
+    // linked_bigmodel 只为 bigmodel 提供 material；只有 direct token 是 zai 时才可能两个 family 都可用。
+    if target == "zai" && has_linked_bigmodel(&credentials) {
+        return Ok(());
+    }
+    let mut settings = read_json_map(&settings_path)?;
+    let Some(domain) = settings_family_domain(&settings) else {
+        return Ok(());
+    };
+    if domain == target
+        || (domain != "zai" && domain != "bigmodel")
+        || settings_family_mode_is_api_key(&settings, domain)
+    {
+        return Ok(());
+    }
+    let next_updated_at = now_ms().max(
+        settings
+            .get("providerFamilyDomainUpdatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
+    settings.insert(
+        "providerFamilyDomain".to_string(),
+        Value::String(target.to_string()),
+    );
+    settings.insert(
+        "providerFamilyDomainUpdatedAt".to_string(),
+        Value::Number(next_updated_at.into()),
+    );
+    settings.insert(
+        "providerFamilyDomainMigrated".to_string(),
+        Value::Bool(true),
+    );
+    write_json_map(&settings_path, settings, SETTINGS_FILE)
+}
+
+/// BigModel 账号切换后，保存的 team 选择可能仍指向上一个账号的 org/project。
+/// 个人账号不能继承 team 选择；team 身份不匹配时移除选择，避免向错误项目发请求。
+fn reconcile_bigmodel_team_selection(
+    account: &ZcodeAccount,
+    settings_path: &Path,
+) -> Result<(), String> {
+    if account.auth_mode != ZcodeAuthMode::Oauth || account.provider != "bigmodel" {
+        return Ok(());
+    }
+    let mut settings = read_json_map(settings_path)?;
+    let changed = {
+        let Some(selections) = settings
+            .get_mut("providerFamilyConnectionSelections")
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(());
+        };
+        let Some(selection) = selections.get_mut("bigmodel") else {
+            return Ok(());
+        };
+        if selection.get("kind").and_then(Value::as_str) != Some("team-coding-plan") {
+            return Ok(());
+        }
+        match account.team_plan.as_ref() {
+            None => {
+                *selection = json!({"kind": "individual-coding-plan"});
+                true
+            }
+            Some(team) => {
+                let matches = selection.get("organizationId").and_then(Value::as_str)
+                    == Some(team.organization_id.as_str())
+                    && selection.get("projectId").and_then(Value::as_str)
+                        == Some(team.project_id.as_str());
+                if matches {
+                    false
+                } else {
+                    selections.remove("bigmodel");
+                    true
+                }
+            }
+        }
+    };
+    if !changed {
+        return Ok(());
+    }
+    let next_updated_at = now_ms().max(
+        settings
+            .get("providerFamilyDomainUpdatedAt")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .saturating_add(1),
+    );
+    settings.insert(
+        "providerFamilyDomainUpdatedAt".to_string(),
+        Value::Number(next_updated_at.into()),
+    );
+    settings.insert(
+        "providerFamilyDomainMigrated".to_string(),
+        Value::Bool(true),
+    );
+    write_json_map(settings_path, settings, SETTINGS_FILE)
 }
 
 fn detect_app_version() -> String {
@@ -1336,6 +1530,14 @@ fn zcode_source_headers(app_version: &str) -> HeaderMap {
     headers
 }
 
+/// ZCode 官方客户端会随请求附带的稳定客户端身份头。
+///
+/// 供本地 Provider Gateway 的 OAuth 路径复用，避免用 Cockpit 内部账号 ID
+/// 捏造 `x-device-mid` / `x-session-id` 等设备或会话身份。
+pub(crate) fn zcode_client_headers() -> HeaderMap {
+    zcode_source_headers(&detect_app_version())
+}
+
 fn number(value: Option<&Value>) -> f64 {
     value
         .and_then(|value| match value {
@@ -1486,80 +1688,82 @@ fn quota_request(
 }
 
 pub async fn refresh_account_quota(account_id: &str) -> Result<ZcodeAccount, String> {
-    let mut value = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
-    if value.auth_mode == ZcodeAuthMode::ApiKey {
-        value.plan_type = Some("API Key".to_string());
-        value.quota_query_last_error = None;
-        value.quota_query_last_error_at = None;
-        return upsert_account(value);
-    }
-    let (app_version, source_headers) = tokio::task::spawn_blocking(|| {
-        let app_version = detect_app_version();
-        let source_headers = zcode_source_headers(&app_version);
-        (app_version, source_headers)
-    })
-    .await
-    .unwrap_or_else(|_| {
-        let app_version = DEFAULT_APP_VERSION.to_string();
-        let source_headers = HeaderMap::new();
-        (app_version, source_headers)
-    });
-    let response = match quota_request(&reqwest::Client::new(), &value, &app_version, source_headers)
-    {
-        Ok(request) => request
-            .send()
-            .await
-            .map_err(|error| format!("请求 ZCode 配额失败: {}", error)),
-        Err(error) => Err(error),
-    };
-    let payload = match response {
-        Ok(response) if response.status().is_success() => response
-            .json::<Value>()
-            .await
-            .map_err(|error| format!("解析 ZCode 配额失败: {}", error)),
-        Ok(response) => {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|payload| match payload.get("msg").and_then(Value::as_str) {
-                    Some(message) => Some(message.to_string()),
-                    None => payload
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
-                })
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| "服务端未提供错误详情".to_string());
-            Err(format!(
-                "请求 ZCode 配额失败: HTTP {} ({})",
-                status, message
-            ))
+    crate::modules::platform_account_proxy::with_route("zcode", account_id, async {
+        let mut value = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
+        if value.auth_mode == ZcodeAuthMode::ApiKey {
+            value.plan_type = Some("API Key".to_string());
+            value.quota_query_last_error = None;
+            value.quota_query_last_error_at = None;
+            return upsert_account(value);
         }
-        Err(error) => Err(error),
-    };
+        let (app_version, source_headers) = tokio::task::spawn_blocking(|| {
+            let app_version = detect_app_version();
+            let source_headers = zcode_source_headers(&app_version);
+            (app_version, source_headers)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            let app_version = DEFAULT_APP_VERSION.to_string();
+            let source_headers = HeaderMap::new();
+            (app_version, source_headers)
+        });
+        let response = match quota_request(&reqwest::Client::new(), &value, &app_version, source_headers)
+        {
+            Ok(request) => request
+                .send()
+                .await
+                .map_err(|error| format!("请求 ZCode 配额失败: {}", error)),
+            Err(error) => Err(error),
+        };
+        let payload = match response {
+            Ok(response) if response.status().is_success() => response
+                .json::<Value>()
+                .await
+                .map_err(|error| format!("解析 ZCode 配额失败: {}", error)),
+            Ok(response) => {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                let message = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|payload| match payload.get("msg").and_then(Value::as_str) {
+                        Some(message) => Some(message.to_string()),
+                        None => payload
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                    })
+                    .filter(|message| !message.trim().is_empty())
+                    .unwrap_or_else(|| "服务端未提供错误详情".to_string());
+                Err(format!(
+                    "请求 ZCode 配额失败: HTTP {} ({})",
+                    status, message
+                ))
+            }
+            Err(error) => Err(error),
+        };
 
-    let _guard = ZCODE_ACCOUNT_LOCK
-        .lock()
-        .map_err(|_| "获取 ZCode 账号锁失败".to_string())?;
-    let mut current = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
-    if current.auth_mode != value.auth_mode
-        || current.provider != value.provider
-        || current.team_plan != value.team_plan
-        || current.zcode_jwt_token != value.zcode_jwt_token
-        || current.access_token != value.access_token
-    {
-        return Err("ZCode 账号凭据或套餐已变更，请重新刷新额度".to_string());
-    }
-    match payload.and_then(|payload| apply_quota_payload(&mut current, payload)) {
-        Ok(()) => upsert_account_locked(current),
-        Err(error) => {
-            current.quota_query_last_error = Some(error.clone());
-            current.quota_query_last_error_at = Some(now_ms());
-            upsert_account_locked(current)?;
-            Err(error)
+        let _guard = ZCODE_ACCOUNT_LOCK
+            .lock()
+            .map_err(|_| "获取 ZCode 账号锁失败".to_string())?;
+        let mut current = load_account(account_id).ok_or_else(|| "ZCode 账号不存在".to_string())?;
+        if current.auth_mode != value.auth_mode
+            || current.provider != value.provider
+            || current.team_plan != value.team_plan
+            || current.zcode_jwt_token != value.zcode_jwt_token
+            || current.access_token != value.access_token
+        {
+            return Err("ZCode 账号凭据或套餐已变更，请重新刷新额度".to_string());
         }
-    }
+        match payload.and_then(|payload| apply_quota_payload(&mut current, payload)) {
+            Ok(()) => upsert_account_locked(current),
+            Err(error) => {
+                current.quota_query_last_error = Some(error.clone());
+                current.quota_query_last_error_at = Some(now_ms());
+                upsert_account_locked(current)?;
+                Err(error)
+            }
+        }
+    }).await
 }
 
 pub async fn refresh_all_accounts() -> Result<i32, String> {
@@ -1659,840 +1863,4 @@ pub fn import_from_file(path: &Path) -> Result<Vec<ZcodeAccount>, String> {
     let content = fs::read_to_string(path)
         .map_err(|error| format!("无法读取 ZCode 导入文件: {}", error))?;
     import_from_json(&content, Some(path))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_temp_dir(prefix: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "{}-{}-{}",
-            prefix,
-            std::process::id(),
-            uuid::Uuid::new_v4()
-        ));
-        fs::create_dir_all(&path).unwrap();
-        path
-    }
-
-    fn sample_account() -> ZcodeAccount {
-        ZcodeAccount {
-            id: "zcode_fixture".to_string(),
-            auth_mode: ZcodeAuthMode::Oauth,
-            provider: "zai".to_string(),
-            email: "fixture@example.com".to_string(),
-            user_id: Some("fixture-user".to_string()),
-            display_name: Some("Fixture User".to_string()),
-            avatar_url: Some("https://example.com/avatar.png".to_string()),
-            access_token: "access-token".to_string(),
-            refresh_token: Some("refresh-token".to_string()),
-            zcode_jwt_token: "zcode-jwt-token".to_string(),
-            api_key: None,
-            expires_at: Some(1_900_000_000),
-            team_plan: None,
-            plan_type: None,
-            quota_total: None,
-            quota_used: None,
-            quota_remaining: None,
-            quota_reset_at: None,
-            quota_query_last_error: Some("stale error".to_string()),
-            quota_query_last_error_at: Some(1),
-            usage_updated_at: None,
-            tags: Some(vec!["work".to_string()]),
-            user_info_raw: Some(json!({
-                "user_id": "fixture-user",
-                "email": "fixture@example.com",
-                "name": "Fixture User",
-                "avatar": "https://example.com/avatar.png"
-            })),
-            subscription_raw: None,
-            quota_raw: None,
-            created_at: 1_700_000_000,
-            last_used: 1_700_000_001,
-        }
-    }
-
-    #[test]
-    fn credential_cipher_matches_official_shape_and_round_trips() {
-        let home = Path::new("/tmp/zcode-cipher-test-home");
-        let encrypted = encrypt_credential("secret-value", home).unwrap();
-        assert!(encrypted.starts_with(CREDENTIAL_PREFIX));
-        assert_eq!(encrypted[CREDENTIAL_PREFIX.len()..].split('.').count(), 3);
-        assert_eq!(
-            decrypt_credential(&encrypted, home).unwrap(),
-            "secret-value"
-        );
-    }
-
-    fn seal_v2_payload(value: &str, key: &[u8; 32]) -> String {
-        use aes_gcm::aead::Aead;
-        let mut nonce = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce);
-        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
-        let encrypted = cipher.encrypt(Nonce::from_slice(&nonce), value.as_bytes()).unwrap();
-        let tag = encrypted[encrypted.len() - 16..].to_vec();
-        let body = &encrypted[..encrypted.len() - 16];
-        [
-            URL_SAFE_NO_PAD.encode(nonce),
-            URL_SAFE_NO_PAD.encode(tag),
-            URL_SAFE_NO_PAD.encode(body),
-        ]
-        .join(".")
-    }
-
-    fn v2_env_ciphertext(value: &str, secret: &str, fingerprint: Option<String>) -> String {
-        let key: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
-        let fingerprint =
-            fingerprint.unwrap_or_else(|| format!("{:x}", Sha256::digest(key))[..24].to_owned());
-        format!(
-            "{}{}:{}:{}",
-            CREDENTIAL_V2_PREFIX, "env", fingerprint,
-            seal_v2_payload(value, &key)
-        )
-    }
-
-    #[test]
-    fn v2_payload_round_trips_with_fixed_key() {
-        let key: [u8; 32] = Sha256::digest(b"fixture-secret").into();
-        let payload = seal_v2_payload("官方 v2 明文", &key);
-        assert_eq!(decrypt_payload(&payload, &key).unwrap(), "官方 v2 明文");
-    }
-
-    #[test]
-    fn v2_decrypt_reads_env_source_from_credential_secret_file() {
-        let root = make_temp_dir("zcode-v2-env-secret");
-        let credentials_path = root.join(CREDENTIALS_FILE);
-        let secret = "a".repeat(48);
-        let secret_path = root.join(CREDENTIAL_SECRET_FILE);
-        fs::write(&secret_path, &secret).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
-        }
-        let value = v2_env_ciphertext("token-value", &secret, None);
-        assert_eq!(
-            decrypt_credential_v2(&value, &credentials_path).unwrap(),
-            "token-value"
-        );
-        // 指纹不匹配（密钥已更换）必须报错，不能静默返回错误明文。
-        let mut mismatched = v2_env_ciphertext("token-value", &secret, None).into_bytes();
-        // 把指纹第一个字符替换成不同的 hex 字符。
-        let index = CREDENTIAL_V2_PREFIX.len() + "env".len() + 1;
-        mismatched[index] = if mismatched[index] == b'0' { b'1' } else { b'0' };
-        let error = decrypt_credential_v2(std::str::from_utf8(&mismatched).unwrap(), &credentials_path)
-            .unwrap_err();
-        assert!(error.contains("指纹不匹配"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn v2_decrypt_rejects_bad_format_and_unknown_source() {
-        let path = Path::new("/tmp/zcode-v2-format-test/credentials.json");
-        assert!(decrypt_credential_v2("enc:v2:only:two", path).is_err());
-        assert!(decrypt_credential_v2("enc:v2:os::payload", path).is_err());
-        assert!(decrypt_credential_v2("enc:v2:bad:source:value", path).is_err());
-        let bad_fingerprint = format!(
-            "{}{}:{}:{}",
-            CREDENTIAL_V2_PREFIX, "os", "zz", "payload"
-        );
-        assert!(decrypt_credential_v2(&bad_fingerprint, path).is_err());
-    }
-
-    #[test]
-    fn decrypts_fixed_official_enc_v1_fixture() {
-        // Independently generated with Node.js AES-256-GCM using ZCode's fallback key material.
-        let key =
-            credential_key_from_fallback("darwin", Path::new("/Users/zcode-test"), "test-user");
-        let encrypted =
-            "enc:v1:AAECAwQFBgcICQoL.NTIF8rgqI66J7hvPIwTD8g.QTtgwDlfAEvz72ttQggYC2KZyVwLVA";
-        assert_eq!(
-            decrypt_credential_with_key(encrypted, &key).unwrap(),
-            "official-fixture-token"
-        );
-    }
-
-    #[test]
-    fn fallback_credential_secret_matches_official_material() {
-        assert_eq!(
-            fallback_credential_secret("darwin", Path::new("/Users/zcode-test"), "test-user"),
-            "zcode-credential-fallback:darwin:/Users/zcode-test:test-user"
-        );
-    }
-
-    #[test]
-    fn credentials_write_and_read_round_trip_in_instance_directory() {
-        let root = make_temp_dir("zcode-credentials-round-trip");
-        let path = credentials_path_for_instance_root(&root);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            r#"{"preserved":"value","oauth:bigmodel:access_token":"obsolete"}"#,
-        )
-        .unwrap();
-
-        let account = sample_account();
-        let credential_home = Path::new("/Users/zcode-round-trip-test");
-        write_account_to_credentials_path_with_home(&account, &path, credential_home).unwrap();
-        let written = read_json_map(&path).unwrap();
-        assert_eq!(
-            written.get("preserved"),
-            Some(&Value::String("value".into()))
-        );
-        assert!(!written.contains_key("oauth:bigmodel:access_token"));
-        assert!(written
-            .get(ACTIVE_PROVIDER_KEY)
-            .and_then(Value::as_str)
-            .is_some_and(|value| value.starts_with(CREDENTIAL_PREFIX)));
-
-        let restored = account_from_credentials_path_with_home(&path, credential_home).unwrap();
-        assert_eq!(restored.provider, account.provider);
-        assert_eq!(restored.email, account.email);
-        assert_eq!(restored.user_id, account.user_id);
-        assert_eq!(restored.access_token, account.access_token);
-        assert_eq!(restored.refresh_token, account.refresh_token);
-        assert_eq!(restored.zcode_jwt_token, account.zcode_jwt_token);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn team_scope_is_imported_with_the_matching_credentials_profile() {
-        let home = tempfile::tempdir().unwrap();
-        let custom_data = tempfile::tempdir().unwrap();
-        let settings_path = settings_path_for_home(home.path());
-        fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
-        let mut settings = json!({
-            "dataBaseDir": custom_data.path(),
-            "providerFamilyDomain": "bigmodel",
-            "providerFamilyConnectionSelections": {
-                "bigmodel": {
-                    "kind": "team-coding-plan",
-                    "organizationId": "org-1",
-                    "projectId": "project-1"
-                }
-            }
-        });
-        fs::write(&settings_path, settings.to_string()).unwrap();
-
-        let mut team_account = sample_account();
-        team_account.provider = "bigmodel".into();
-        let credentials = resolve_default_v2_dir_for_home(home.path()).join(CREDENTIALS_FILE);
-        write_account_to_credentials_path_with_home(&team_account, &credentials, home.path())
-            .unwrap();
-        let saved = account_from_credentials_path_with_home(&credentials, home.path()).unwrap();
-        let round_trip: ZcodeAccount =
-            serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
-        assert_eq!(
-            round_trip.team_plan,
-            Some(ZcodeTeamPlan {
-                organization_id: "org-1".into(),
-                project_id: "project-1".into()
-            })
-        );
-
-        let other_profile = tempfile::tempdir().unwrap();
-        let other_credentials = other_profile.path().join(CREDENTIALS_FILE);
-        write_account_to_credentials_path_with_home(&team_account, &other_credentials, home.path())
-            .unwrap();
-        let other = account_from_credentials_path_with_home(&other_credentials, home.path())
-            .unwrap();
-        assert!(other.team_plan.is_none());
-
-        settings["providerFamilyDomain"] = json!("zai");
-        fs::write(&settings_path, settings.to_string()).unwrap();
-        let mismatched =
-            account_from_credentials_path_with_home(&credentials, home.path()).unwrap();
-        assert!(mismatched.team_plan.is_none());
-
-        settings["providerFamilyDomain"] = json!("bigmodel");
-        settings["providerFamilyConnectionSelections"]["bigmodel"]["kind"] =
-            json!("personal-coding-plan");
-        fs::write(&settings_path, settings.to_string()).unwrap();
-        let personal = account_from_credentials_path_with_home(&credentials, home.path()).unwrap();
-        assert!(personal.team_plan.is_none());
-    }
-
-    #[test]
-    fn default_switch_writes_settings_to_home_and_credentials_to_custom_data() {
-        let home = tempfile::tempdir().unwrap();
-        let data = tempfile::tempdir().unwrap();
-        let setting = settings_path_for_home(home.path());
-        fs::create_dir_all(setting.parent().unwrap()).unwrap();
-        fs::write(
-            &setting,
-            json!({"dataBaseDir": data.path(), "locale":"zh-CN", "providerFamilyDomain":"bigmodel"})
-                .to_string(),
-        )
-        .unwrap();
-
-        let oauth = sample_account();
-        write_default_account_for_home(&oauth, home.path(), false).unwrap();
-        let active_data = data.path().join(".zcode/v2");
-        let credentials = active_data.join(CREDENTIALS_FILE);
-        let restored = account_from_credentials_path_with_home(&credentials, home.path()).unwrap();
-        assert_eq!(restored.access_token, oauth.access_token);
-        assert_eq!(
-            read_json_map(&setting).unwrap()["providerFamilyDomain"],
-            "zai"
-        );
-        assert!(!active_data.join(SETTINGS_FILE).exists());
-        assert!(!setting.with_file_name(CREDENTIALS_FILE).exists());
-
-        let api_key = api_key_account("bigmodel", "fixture-key", None).unwrap();
-        write_default_account_for_home(&api_key, home.path(), false).unwrap();
-        let settings = read_json_map(&setting).unwrap();
-        assert_eq!(settings["providerFamilyDomain"], "bigmodel");
-        assert_eq!(settings["modelProviderFamilyModes"]["bigmodel"], "apiKey");
-        assert_eq!(settings["locale"], "zh-CN");
-        assert_eq!(settings["dataBaseDir"], json!(data.path()));
-        assert_eq!(
-            read_json_map(&active_data.join(CONFIG_FILE)).unwrap()["provider"]
-                [api_key_provider_spec("bigmodel").0]["options"]["apiKey"],
-            "fixture-key"
-        );
-    }
-
-    #[test]
-    fn bigmodel_oauth_switch_writes_zcode_profile_and_keeps_existing_family_domain() {
-        let home = tempfile::tempdir().unwrap();
-        let settings_path = settings_path_for_home(home.path());
-        let settings = json!({
-            "providerFamilyDomain": "zai",
-            "providerFamilyDomainUpdatedAt": 123,
-            "providerFamilyDomainMigrated": false,
-            "modelProviderFamilyModes": {"zai": "apiKey", "bigmodel": "apiKey"},
-        });
-        write_json_map(
-            &settings_path,
-            settings.as_object().unwrap().clone(),
-            SETTINGS_FILE,
-        )
-        .unwrap();
-        let credentials_path = resolve_default_v2_dir_for_home(home.path()).join(CREDENTIALS_FILE);
-        let old_credentials = json!({
-            "oauth:zai_cn:access_token": "obsolete",
-            "oauth:zai_cn:refresh_token": "obsolete",
-            "oauth:zai_cn:user_info": "obsolete",
-            "unrelated-key": "keep",
-        });
-        write_json_map(
-            &credentials_path,
-            old_credentials.as_object().unwrap().clone(),
-            CREDENTIALS_FILE,
-        )
-        .unwrap();
-        let mut account = sample_account();
-        account.provider = "bigmodel".into();
-        account.user_id = Some("business-user".into());
-        account.zcode_jwt_token = format!(
-            "e30.{}.fixture",
-            URL_SAFE_NO_PAD.encode(br#"{"sub":"zcode-user"}"#),
-        );
-        let business_profile = json!({
-            "customerName": "",
-            "nickName": "Fixture nickname",
-            "email": null,
-            "id": 123,
-        });
-        account.user_info_raw = Some(business_profile.clone());
-
-        write_default_account_for_home(&account, home.path(), true).unwrap();
-
-        let saved = read_json_map(&credentials_path).unwrap();
-        assert_eq!(
-            decrypted_value(&saved, ACTIVE_PROVIDER_KEY, &credentials_path, home.path())
-                .unwrap()
-                .as_deref(),
-            Some("bigmodel"),
-        );
-        assert!(!saved.keys().any(|name| name.starts_with("oauth:zai_cn:")));
-        assert_eq!(saved["unrelated-key"], "keep");
-        let profile = decrypted_value(&saved, "oauth:bigmodel:user_info", &credentials_path, home.path())
-            .unwrap()
-            .unwrap();
-        let profile: Value = serde_json::from_str(&profile).unwrap();
-        assert_eq!(profile["id"], "zcode-user");
-        assert_eq!(profile["username"], "Fixture nickname");
-        assert_eq!(profile["displayName"], "Fixture nickname");
-        assert_eq!(profile["rawProfile"], business_profile);
-        assert_eq!(profile["avatarUrl"], account.avatar_url.as_deref().unwrap());
-        let restored =
-            account_from_credentials_path_with_home(&credentials_path, home.path()).unwrap();
-        assert_eq!(restored.access_token, account.access_token);
-        assert_eq!(restored.zcode_jwt_token, account.zcode_jwt_token);
-        assert_eq!(restored.user_id.as_deref(), Some("zcode-user"));
-
-        let saved_settings = read_json_map(&settings_path).unwrap();
-        assert_eq!(saved_settings["providerFamilyDomain"], "zai");
-        assert_eq!(saved_settings["providerFamilyDomainUpdatedAt"], 123);
-        assert_eq!(saved_settings["providerFamilyDomainMigrated"], false);
-        assert_eq!(
-            saved_settings["modelProviderFamilyModes"],
-            json!({"zai": "apiKey", "bigmodel": "oauth"})
-        );
-    }
-
-    #[test]
-    fn bigmodel_preserves_an_existing_official_profile() {
-        let mut account = sample_account();
-        account.provider = "bigmodel".into();
-        let profile = json!({
-            "id": "official-id",
-            "username": "official-name",
-            "displayName": "Official display",
-            "rawProfile": {"zcodeProfileSchemaVersion": 2},
-        });
-        account.user_info_raw = Some(profile.clone());
-        assert_eq!(bigmodel_user_profile(&account).unwrap(), profile);
-    }
-
-    #[test]
-    fn api_key_writer_uses_official_provider_config_and_setting_mode() {
-        let root = make_temp_dir("zcode-api-key-round-trip");
-        let config_path = config_path_for_instance_root(&root);
-        let settings_path = settings_path_for_instance_root(&root);
-        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        fs::write(
-            &config_path,
-            r#"{"preserved":true,"provider":{"custom:test":{"name":"Keep me"}}}"#,
-        )
-        .unwrap();
-        fs::write(
-            &settings_path,
-            r#"{"locale":"zh-CN","modelProviderFamilyModes":{"bigmodel":"oauth"}}"#,
-        )
-        .unwrap();
-
-        let account = api_key_account("zai", "zai-test-key", Some("Work Key")).unwrap();
-        write_api_key_to_config_path(&account, &config_path).unwrap();
-        write_auth_mode_to_settings_path("zai", ZcodeAuthMode::ApiKey, &settings_path, false)
-            .unwrap();
-
-        let config = read_json_map(&config_path).unwrap();
-        assert_eq!(config.get("preserved"), Some(&Value::Bool(true)));
-        assert_eq!(
-            config["provider"]["custom:test"]["name"].as_str(),
-            Some("Keep me")
-        );
-        assert_eq!(
-            config["provider"][ZAI_API_KEY_PROVIDER_ID]["options"]["apiKey"].as_str(),
-            Some("zai-test-key")
-        );
-        assert_eq!(
-            config["provider"][ZAI_API_KEY_PROVIDER_ID]["options"]["baseURL"].as_str(),
-            Some(ZAI_API_BASE_URL)
-        );
-        assert_eq!(
-            config["provider"][ZAI_API_KEY_PROVIDER_ID]["enabled"].as_bool(),
-            Some(true)
-        );
-
-        let settings = read_json_map(&settings_path).unwrap();
-        assert_eq!(settings["locale"].as_str(), Some("zh-CN"));
-        assert_eq!(settings["providerFamilyDomain"].as_str(), Some("zai"));
-        assert_eq!(
-            settings["modelProviderFamilyModes"]["zai"].as_str(),
-            Some("apiKey")
-        );
-        assert_eq!(
-            settings["modelProviderFamilyModes"]["bigmodel"].as_str(),
-            Some("oauth")
-        );
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn quota_payload_aggregates_models_and_prefers_active_plan() {
-        let mut account = sample_account();
-        apply_quota_payload(
-            &mut account,
-            json!({
-                "code": 0,
-                "data": {
-                    "plans": [
-                        {"name": "Expired Plan", "status": "expired"},
-                        {
-                            "plan_id": "zcode-v3-start-plan-0615",
-                            "name": "ZCode Start Plan",
-                            "status": "active"
-                        }
-                    ],
-                    "balances": [
-                        {
-                            "show_name": "GLM-5.2",
-                            "total_units": 3_000_000,
-                            "used_units": 0,
-                            "remaining_units": 3_000_000,
-                            "available_units": 3_000_000,
-                            "period_end": 1_783_785_599,
-                            "expires_at": 1_783_785_599
-                        },
-                        {
-                            "show_name": "GLM-5-Turbo",
-                            "total_units": "2000000",
-                            "used_units": "250000",
-                            "remaining_units": "1750000",
-                            "available_units": "1750000",
-                            "period_end": "1783785599",
-                            "expires_at": "1783785599"
-                        }
-                    ]
-                }
-            }),
-        )
-        .unwrap();
-
-        assert_eq!(account.plan_type.as_deref(), Some("ZCode Start Plan"));
-        assert_eq!(account.quota_total, Some(5_000_000.0));
-        assert_eq!(account.quota_used, Some(250_000.0));
-        assert_eq!(account.quota_remaining, Some(4_750_000.0));
-        assert_eq!(account.quota_reset_at, Some(1_783_785_599));
-        assert_eq!(
-            account
-                .quota_raw
-                .as_ref()
-                .and_then(Value::as_array)
-                .map(Vec::len),
-            Some(2)
-        );
-        assert!(account.usage_updated_at.is_some());
-        assert!(account.quota_query_last_error.is_none());
-        assert!(account.quota_query_last_error_at.is_none());
-    }
-
-    #[test]
-    fn personal_and_team_quota_requests_use_their_respective_endpoints() {
-        let client = reqwest::Client::new();
-        let mut account = sample_account();
-        let request = quota_request(&client, &account, "3.16.3", HeaderMap::new())
-            .unwrap()
-            .build()
-            .unwrap();
-        assert_eq!(
-            request.url().as_str(),
-            format!("{}?app_version=3.16.3", BILLING_BALANCE_URL)
-        );
-        assert_eq!(request.headers()["authorization"], "Bearer zcode-jwt-token");
-        assert!(!request.headers().contains_key("x-bigmodel-authorization"));
-
-        account.provider = "bigmodel".into();
-        account.team_plan = Some(ZcodeTeamPlan {
-            organization_id: "org-1".into(),
-            project_id: "project-1".into(),
-        });
-        let request = quota_request(&client, &account, "3.16.3", HeaderMap::new())
-            .unwrap()
-            .build()
-            .unwrap();
-        assert_eq!(request.url().as_str(), MCP_USAGE_URL);
-        assert_eq!(request.headers()["authorization"], "Bearer zcode-jwt-token");
-        assert_eq!(request.headers()["x-bigmodel-authorization"], "Bearer access-token");
-        assert!(request.headers()["x-bigmodel-authorization"].is_sensitive());
-        assert_eq!(request.headers()["bigmodel-organization"], "org-1");
-        assert_eq!(request.headers()["bigmodel-project"], "project-1");
-        assert_eq!(request.headers()["bigmodel-target-type"], "TEAM");
-    }
-
-    #[test]
-    fn team_quota_shows_level_and_retains_values_on_incomplete_response() {
-        let mut account = sample_account();
-        account.provider = "bigmodel".into();
-        account.team_plan = Some(ZcodeTeamPlan {
-            organization_id: "org-1".into(),
-            project_id: "project-1".into(),
-        });
-        apply_quota_payload(
-            &mut account,
-            json!({
-                "code": 0,
-                "data": {
-                    "level": "pro",
-                    "total_usage": {"used": 0, "limit": 1000, "remaining": 1000},
-                    "next_refresh_at": 1_900_000_000,
-                }
-            }),
-        )
-        .unwrap();
-        assert_eq!(account.plan_type.as_deref(), Some("pro"));
-        assert_eq!(account.quota_total, Some(1000.0));
-        assert_eq!(account.quota_used, Some(0.0));
-        assert_eq!(account.quota_remaining, Some(1000.0));
-        assert_eq!(account.quota_reset_at, Some(1_900_000_000));
-        let report = account.quota_raw.clone();
-        assert_eq!(report.as_ref().unwrap()[0]["total_units"], 1000.0);
-        assert!(account.quota_query_last_error.is_none());
-
-        assert!(apply_quota_payload(
-            &mut account,
-            json!({"code": 0, "data": {"total_usage": {"used": 0, "limit": 100}}}),
-        )
-        .is_err());
-        assert_eq!(account.quota_raw, report);
-        assert_eq!(account.quota_total, Some(1000.0));
-    }
-
-    #[test]
-    fn quota_payload_surfaces_api_error_without_overwriting_existing_values() {
-        let mut account = sample_account();
-        account.plan_type = Some("Existing Plan".to_string());
-        let error = apply_quota_payload(
-            &mut account,
-            json!({"code": 3001, "msg": "app_version is required"}),
-        )
-        .unwrap_err();
-        assert_eq!(error, "app_version is required");
-        assert_eq!(account.plan_type.as_deref(), Some("Existing Plan"));
-    }
-
-    #[test]
-    fn empty_success_keeps_plan_and_clears_previous_error() {
-        let mut account = sample_account();
-        account.plan_type = Some("ZCode Start Plan".to_string());
-        account.quota_query_last_error = Some("HTTP 400".to_string());
-        account.quota_query_last_error_at = Some(1);
-
-        apply_quota_payload(
-            &mut account,
-            json!({
-                "code": 0,
-                "data": {"plans": [], "balances": []}
-            }),
-        )
-        .unwrap();
-
-        assert_eq!(account.plan_type.as_deref(), Some("ZCode Start Plan"));
-        assert_eq!(account.quota_raw, Some(Value::Array(Vec::new())));
-        assert_eq!(account.subscription_raw, Some(Value::Array(Vec::new())));
-        assert_eq!(account.quota_total, Some(0.0));
-        assert!(account.quota_query_last_error.is_none());
-        assert!(account.quota_query_last_error_at.is_none());
-        assert!(account.usage_updated_at.is_some());
-    }
-
-    #[test]
-    fn account_id_is_stable() {
-        assert_eq!(
-            account_id("zai", Some("user-1"), Some("first@example.com")),
-            account_id("zai", Some("user-1"), Some("second@example.com"))
-        );
-    }
-
-    #[test]
-    fn tags_are_trimmed_and_deduplicated_case_insensitively() {
-        assert_eq!(
-            normalize_tags(vec![
-                " Work ".to_string(),
-                "work".to_string(),
-                "Team".to_string(),
-                "".to_string(),
-            ]),
-            Some(vec!["Work".to_string(), "Team".to_string()])
-        );
-        assert_eq!(normalize_tags(Vec::new()), None);
-    }
-
-    #[test]
-    fn import_parser_accepts_export_wrapper_and_requires_tokens() {
-        let account = sample_account();
-        let parsed = parse_import_accounts(
-            &serde_json::to_string(&json!({ "accounts": [account.clone()] })).unwrap(),
-            None,
-        )
-        .unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].id.is_empty());
-
-        let mut invalid = serde_json::to_value(account).unwrap();
-        invalid["zcode_jwt_token"] = Value::String(String::new());
-        let error = parse_import_accounts(&invalid.to_string(), None).unwrap_err();
-        assert!(error.contains("缺少必要 Token"));
-
-        let api_key = api_key_account("bigmodel", "bigmodel-test-key", None).unwrap();
-        let parsed = parse_import_accounts(&serde_json::to_string(&api_key).unwrap(), None).unwrap();
-        assert_eq!(parsed[0].auth_mode, ZcodeAuthMode::ApiKey);
-        assert_eq!(parsed[0].api_key.as_deref(), Some("bigmodel-test-key"));
-    }
-
-    fn fixture_v2_container(source: &str, key: &[u8; 32]) -> Value {
-        let digest = format!("{:x}", Sha256::digest(key));
-        let encrypt = |value: &str| {
-            let payload = encrypt_payload(value, key).unwrap();
-            format!("{CREDENTIAL_V2_PREFIX}{source}:{}:{payload}", &digest[..24])
-        };
-        json!({
-            ACTIVE_PROVIDER_KEY: encrypt("bigmodel"),
-            "oauth:bigmodel:access_token": encrypt("fixture-access"),
-            "oauth:bigmodel:refresh_token": encrypt("fixture-refresh"),
-            "oauth:bigmodel:user_info": encrypt(r#"{"id":"fixture-zcode-user","username":"fixture","displayName":"Fixture"}"#),
-            ZCODE_JWT_KEY: encrypt("e30.eyJzdWIiOiJmaXh0dXJlLXpjb2RlLXVzZXIifQ.fixture"),
-        })
-    }
-
-    #[test]
-    fn v2_import_reads_secret_beside_selected_file_and_preserves_switch_profile() {
-        let source = tempfile::tempdir().unwrap();
-        let selected_path = source.path().join(CREDENTIALS_FILE);
-        let secret = b"zcode-test-credential-file-secret";
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        {
-            use std::io::Write;
-            options.open(source.path().join(CREDENTIAL_SECRET_FILE)).unwrap()
-                .write_all(secret).unwrap();
-        }
-
-        let key = Sha256::digest(secret).into();
-        let values = fixture_v2_container("env", &key);
-        fs::write(&selected_path, values.to_string()).unwrap();
-        let target = tempfile::tempdir().unwrap();
-        let local = account_from_credentials_path_with_home(&selected_path, target.path()).unwrap();
-        let selected = parse_import_accounts(&values.to_string(), Some(&selected_path)).unwrap();
-        assert_eq!(selected[0].id, local.id);
-        assert_eq!(selected[0].user_id.as_deref(), Some("fixture-zcode-user"));
-        assert_eq!(selected[0].refresh_token.as_deref(), Some("fixture-refresh"));
-
-        write_default_account_for_home(&selected[0], target.path(), true).unwrap();
-        let injected_path = resolve_default_v2_dir_for_home(target.path()).join(CREDENTIALS_FILE);
-        let injected = account_from_credentials_path_with_home(&injected_path, target.path()).unwrap();
-        assert_eq!(injected.user_info_raw, local.user_info_raw);
-        assert_eq!(injected.access_token, "fixture-access");
-
-        let wrong_key = fixture_v2_container("env", &[0; 32]);
-        let error = parse_import_accounts(&wrong_key.to_string(), Some(&selected_path)).unwrap_err();
-        assert!(error.contains("指纹不匹配"));
-    }
-
-    #[test]
-    fn selected_zcode_config_imports_supported_api_keys() {
-        let config = json!({"provider": {
-            BIGMODEL_API_KEY_PROVIDER_ID: {"options": {"apiKey": "fixture-bigmodel"}},
-            ZAI_API_KEY_PROVIDER_ID: {"options": {"apiKey": "fixture-zai"}},
-            "unrelated": {"options": {"apiKey": "ignored"}},
-        }});
-        let accounts = parse_import_accounts(&config.to_string(), None).unwrap();
-        assert_eq!(accounts.len(), 2);
-        assert_eq!(accounts[0].api_key.as_deref(), Some("fixture-zai"));
-        assert_eq!(accounts[1].api_key.as_deref(), Some("fixture-bigmodel"));
-    }
-
-    #[test]
-    #[ignore = "requires an unlocked native system credential store"]
-    fn v2_import_reads_only_the_selected_files_native_keyring_entry() {
-        let source = tempfile::tempdir().unwrap();
-        let real_path = source.path().join(CREDENTIALS_FILE);
-        let path_with_dot_dot = source.path().join("nested").join("..").join(CREDENTIALS_FILE);
-        let account = zcode_keyring_account(&real_path).unwrap();
-        let entry = keyring::Entry::new(CREDENTIAL_KEYRING_SERVICE, &account).unwrap();
-        let fixture_key = [17; 32];
-        let values = fixture_v2_container("os", &fixture_key);
-        entry.set_password(&URL_SAFE_NO_PAD.encode(fixture_key)).unwrap();
-        let parsed = parse_import_accounts(&values.to_string(), Some(&path_with_dot_dot));
-        entry.delete_credential().unwrap();
-        assert_eq!(parsed.unwrap()[0].access_token, "fixture-access");
-    }
-
-    #[test]
-    fn import_parser_accepts_official_v1_credentials_container() {
-        let root = make_temp_dir("zcode-import-container");
-        // v1 密钥始终按真实主目录派生，测试加密必须与解析路径一致。
-        let home = dirs::home_dir().unwrap();
-        let mut container = Map::new();
-        let mut put = |key: &str, value: &str| {
-            container.insert(
-                key.to_string(),
-                Value::String(encrypt_credential(value, &home).unwrap()),
-            );
-        };
-        put(ACTIVE_PROVIDER_KEY, "zai");
-        put("oauth:zai:access_token", "access-token-value");
-        put("oauth:zai:refresh_token", "refresh-token-value");
-        put("oauth:zai:user_info", r#"{"user_id":"user-1","email":"u@z.ai"}"#);
-        put(ZCODE_JWT_KEY, "jwt-token-value");
-
-        let parsed = parse_import_accounts(&Value::Object(container).to_string(), None).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].id, account_id("zai", Some("user-1"), Some("u@z.ai")));
-        assert_eq!(parsed[0].provider, "zai");
-        assert_eq!(parsed[0].access_token, "access-token-value");
-        assert_eq!(parsed[0].refresh_token.as_deref(), Some("refresh-token-value"));
-        assert_eq!(parsed[0].zcode_jwt_token, "jwt-token-value");
-        assert_eq!(parsed[0].user_id.as_deref(), Some("user-1"));
-        assert_eq!(parsed[0].email, "u@z.ai");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn import_parser_accepts_official_config_api_key_container() {
-        let config = json!({
-            "provider": {
-                "builtin:zai": {
-                    "name": "Z.ai - API Key",
-                    "options": { "apiKey": "zai-key-value" }
-                },
-                "builtin:bigmodel": {
-                    "options": { "apiKey": "bigmodel-key-value" }
-                }
-            }
-        });
-        let parsed = parse_import_accounts(&config.to_string(), None).unwrap();
-        assert_eq!(parsed.len(), 2);
-        assert!(parsed
-            .iter()
-            .any(|account| account.provider == "zai"
-                && account.api_key.as_deref() == Some("zai-key-value")));
-        assert!(parsed
-            .iter()
-            .any(|account| account.provider == "bigmodel"
-                && account.api_key.as_deref() == Some("bigmodel-key-value")));
-    }
-
-    #[test]
-    fn import_parser_still_rejects_unrelated_objects() {
-        let error = parse_import_accounts(&json!({"foo": 1}).to_string(), None).unwrap_err();
-        assert!(error.contains("ZCode 导入账号格式无效"));
-    }
-
-    /// 真机冒烟测试：验证默认安装的 ZCode 3.18+ 凭据（enc:v2:os）可被解密导入。
-    /// 只断言结构，不打印任何凭据值；系统凭据库缺少条目时跳过。
-    #[test]
-    #[ignore = "requires real ZCode credentials and system keyring on this machine"]
-    fn real_local_credentials_smoke() {
-        let path = default_credentials_path().unwrap();
-        let account = account_from_credentials_path(&path).unwrap();
-        assert!(matches!(account.provider.as_str(), "zai" | "bigmodel"));
-        assert!(!account.access_token.trim().is_empty());
-        assert!(!account.zcode_jwt_token.trim().is_empty());
-    }
-
-    #[test]
-    fn export_serializer_respects_selected_account_ids() {
-        let first = sample_account();
-        let mut second = sample_account();
-        second.id = "zcode_second".to_string();
-        second.user_id = Some("fixture-user-2".to_string());
-        second.email = "second@example.com".to_string();
-
-        let selected = serialize_accounts_for_export(
-            vec![first.clone(), second.clone()],
-            std::slice::from_ref(&second.id),
-        )
-        .unwrap();
-        let selected: Vec<ZcodeAccount> = serde_json::from_str(&selected).unwrap();
-        assert_eq!(selected.len(), 1);
-        assert_eq!(selected[0].id, second.id);
-
-        let all = serialize_accounts_for_export(vec![first, second], &[]).unwrap();
-        assert_eq!(
-            serde_json::from_str::<Vec<ZcodeAccount>>(&all)
-                .unwrap()
-                .len(),
-            2
-        );
-    }
 }

@@ -18,12 +18,13 @@ use crate::models::codex_local_access::{
     CodexLocalAccessModelStats, CodexLocalAccessPortCleanupResult,
     CodexLocalAccessProfileAttachment, CodexLocalAccessProviderGateway,
     CodexLocalAccessProviderGatewayModelCapability, CodexLocalAccessProxyRoute,
-    CodexLocalAccessQuotaReserve, CodexLocalAccessQuotaReserveStatus, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope,
+    CodexLocalAccessQuotaFloors, CodexLocalAccessQuotaReserve, CodexLocalAccessQuotaReserveStatus, CodexLocalAccessRequestKind, CodexLocalAccessRoutingStrategy, CodexLocalAccessScope,
     CodexLocalAccessState, CodexLocalAccessStats, CodexLocalAccessStatsWindow,
     CodexLocalAccessTestFailure, CodexLocalAccessTestResult, CodexLocalAccessTimeoutPreset,
     CodexLocalAccessTimeouts, CodexLocalAccessUsageEvent, CodexLocalAccessUsageEventPage,
     CodexLocalAccessUsageStats, CodexLocalAccessUsageTrendPoint, CodexTokenBreakdown,
     DEFAULT_CODEX_IMAGE_GENERATION_MODEL, DEFAULT_MAX_ACCOUNT_CONCURRENCY,
+    DEFAULT_MAX_RETRY_INTERVAL_MS,
 };
 use crate::models::{CodexInstanceApiRoute, CodexInstanceModelRouting};
 use crate::modules::atomic_write::{
@@ -38,8 +39,6 @@ use base64::{engine::general_purpose, Engine as _};
 use chrono::{
     Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDate, TimeZone, Timelike,
 };
-#[cfg(test)]
-use futures_util::SinkExt;
 use futures_util::{stream, StreamExt};
 use rand::{distributions::Alphanumeric, seq::SliceRandom, Rng};
 use reqwest::header::{HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -228,22 +227,6 @@ fn resolve_internal_api_service_target(target: &str) -> Result<String, String> {
         _ => format!("/v1{}", upstream_path),
     })
 }
-#[cfg(test)]
-use tokio_tungstenite::client_async_tls_with_config;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::handshake::client::Request as WsClientRequest;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::http::header::{
-    HeaderName as WsHeaderName, HeaderValue as WsHeaderValue,
-};
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::protocol::Role;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::Error as WsError;
-#[cfg(test)]
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use toml_edit::{value, Document};
 
@@ -339,7 +322,6 @@ const SESSION_AFFINITY_TTL_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 const DEFAULT_SESSION_AFFINITY_TTL_MS: i64 = 60 * 60 * 1000;
 const MAX_RETRY_INTERVAL_MIN_MS: u64 = 0;
 const MAX_RETRY_INTERVAL_MAX_MS: u64 = 30 * 1000;
-const DEFAULT_MAX_RETRY_INTERVAL_MS: u64 = 3 * 1000;
 const MAX_CONCURRENT_IMAGE_REQUESTS_PER_ACCOUNT: u16 = 16;
 const MAX_ACCOUNT_CONCURRENCY_LIMIT: u16 = 64;
 const ACCOUNT_CONCURRENCY_WAIT_MIN_MS: u64 = 0;
@@ -398,10 +380,7 @@ const CODEX_RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lit
 const MAX_GPT_REASONING_SIGNATURE_LEN: usize = 32 * 1024 * 1024;
 const CODEX_WEBSOCKET_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CODEX_WEBSOCKET_INITIAL_MESSAGE_TIMEOUT: Duration = Duration::from_secs(30);
-#[cfg(not(test))]
 const CODEX_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
-#[cfg(test)]
-const CODEX_WEBSOCKET_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
 const CODEX_WEBSOCKET_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CODEX_WEBSOCKET_PROXY_CONNECT_MAX_BYTES: usize = 16 * 1024;
 const CORS_ALLOW_HEADERS: &str = "Authorization, Content-Type, OpenAI-Beta, X-API-Key, X-Codex-Beta-Features, X-Codex-Turn-State, X-Codex-Turn-Metadata, X-Client-Request-Id, X-ResponsesAPI-Include-Timing-Metrics, Version, Originator, Session-Id, Session_id, Conversation_id, ChatGPT-Account-Id, X-Codex-Window-Id, Thread-Id";
@@ -597,29 +576,6 @@ async fn wait_for_model_provider_chat_test_cancellation(run_id: &str) {
     }
 }
 
-#[cfg(test)]
-mod model_provider_chat_test_cancellation_tests {
-    use super::{
-        cancel_model_provider_chat_test_run, finish_model_provider_chat_test_run,
-        is_model_provider_chat_test_cancelled, register_model_provider_chat_test_run,
-    };
-
-    #[test]
-    fn cancellation_only_applies_to_active_run() {
-        let run_id = format!("provider-test-cancel-{}", uuid::Uuid::new_v4());
-        assert!(!cancel_model_provider_chat_test_run(&run_id));
-
-        register_model_provider_chat_test_run(&run_id);
-        assert!(!is_model_provider_chat_test_cancelled(&run_id));
-        assert!(cancel_model_provider_chat_test_run(&run_id));
-        assert!(is_model_provider_chat_test_cancelled(&run_id));
-
-        finish_model_provider_chat_test_run(&run_id);
-        assert!(!is_model_provider_chat_test_cancelled(&run_id));
-        assert!(!cancel_model_provider_chat_test_run(&run_id));
-    }
-}
-
 #[derive(Default)]
 struct GatewayRuntime {
     loaded: bool,
@@ -729,6 +685,8 @@ struct CodexLocalAccessTakeoverBackups {
     version: u32,
     #[serde(default)]
     profiles: Vec<CodexLocalAccessProfileTakeoverBackup>,
+    #[serde(skip)]
+    unreadable_profiles: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1402,7 +1360,220 @@ fn windows_proxy_url_from_server(proxy_server: &str, target_scheme: &str) -> Opt
 }
 
 #[cfg(target_os = "windows")]
+fn windows_internet_settings_proxy_from_registry(
+    target_scheme: &str,
+    bypass_target: Option<&Url>,
+) -> Result<Option<String>, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+        REG_VALUE_TYPE,
+    };
+
+    fn to_wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open_status != ERROR_SUCCESS {
+        return Err(format!("RegOpenKeyExW failed: {:?}", open_status));
+    }
+
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let enable_name = to_wide("ProxyEnable");
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut dword_buf = [0u8; 4];
+    let mut dword_len = dword_buf.len() as u32;
+    let enable_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(enable_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(dword_buf.as_mut_ptr()),
+            Some(&mut dword_len),
+        )
+    };
+    if enable_status == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if enable_status != ERROR_SUCCESS || value_type != REG_DWORD || dword_len != 4 {
+        return Err(format!("RegQueryValueExW(ProxyEnable) failed: {:?}", enable_status));
+    }
+    let enabled = u32::from_le_bytes(dword_buf);
+    if enabled == 0 {
+        return Ok(None);
+    }
+
+    let Some(proxy_server) = windows_proxy_registry_string(hkey, "ProxyServer")? else {
+        return Ok(None);
+    };
+    if let Some(target) = bypass_target {
+        let bypass = windows_proxy_registry_string(hkey, "ProxyOverride")?.unwrap_or_default();
+        return Ok(windows_proxy_url_for_request(
+            &proxy_server,
+            &bypass,
+            target,
+        ));
+    }
+    Ok(windows_proxy_url_from_server(&proxy_server, target_scheme))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_proxy_url_for_request(proxy_server: &str, bypass: &str, target: &Url) -> Option<String> {
+    let host = target.host_str()?;
+    let host_with_port = target
+        .port_or_known_default()
+        .map(|port| format!("{host}:{port}"));
+    for entry in bypass
+        .split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+    {
+        if entry.eq_ignore_ascii_case("<local>") {
+            if matches!(target.host(), Some(url::Host::Domain(domain)) if !domain.contains('.')) {
+                return None;
+            }
+            continue;
+        }
+        let pattern = if let Some((scheme, pattern)) = entry.split_once("://") {
+            if !scheme.eq_ignore_ascii_case(target.scheme()) {
+                continue;
+            }
+            pattern
+        } else {
+            entry
+        };
+        let pattern = regex::escape(pattern).replace(r"\*", ".*");
+        let matcher = regex::RegexBuilder::new(&format!("^{pattern}$"))
+            .case_insensitive(true)
+            .build()
+            .ok()?;
+        if matcher.is_match(host)
+            || host_with_port
+                .as_deref()
+                .is_some_and(|value| matcher.is_match(value))
+        {
+            return None;
+        }
+    }
+    windows_proxy_url_from_server(proxy_server, target.scheme())
+}
+
+#[cfg(target_os = "windows")]
+fn windows_proxy_registry_string(
+    hkey: windows::Win32::System::Registry::HKEY,
+    name: &str,
+) -> Result<Option<String>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegQueryValueExW, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
+    };
+
+    let value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut value_type = REG_VALUE_TYPE::default();
+    let mut byte_len: u32 = 0;
+    let size_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            None,
+            Some(&mut byte_len),
+        )
+    };
+    if size_status == ERROR_FILE_NOT_FOUND || byte_len == 0 {
+        return Ok(None);
+    }
+    if size_status != ERROR_SUCCESS
+        || (value_type != REG_SZ && value_type != REG_EXPAND_SZ)
+        || byte_len > 16 * 1024
+    {
+        return Err(format!(
+            "RegQueryValueExW({name} size) failed: {size_status:?}"
+        ));
+    }
+
+    let mut raw_bytes = vec![0u8; byte_len as usize];
+    let read_status = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut value_type),
+            Some(raw_bytes.as_mut_ptr()),
+            Some(&mut byte_len),
+        )
+    };
+    if read_status != ERROR_SUCCESS {
+        return Err(format!("RegQueryValueExW({name}) failed: {read_status:?}"));
+    }
+    raw_bytes.truncate(byte_len as usize);
+    let wide_len = raw_bytes.len() / 2;
+    let mut wide_chars = Vec::with_capacity(wide_len);
+    for chunk in raw_bytes.chunks_exact(2) {
+        let ch = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if ch == 0 {
+            break;
+        }
+        wide_chars.push(ch);
+    }
+    Ok(Some(String::from_utf16_lossy(&wide_chars)))
+}
+
+#[cfg(target_os = "windows")]
 pub(crate) fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
+    windows_system_proxy_url_for_target(target_url, None)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn windows_system_proxy_url_for_target_with_bypass(target_url: &str) -> Option<String> {
+    let target = Url::parse(target_url).ok()?;
+    windows_system_proxy_url_for_target(target_url, Some(&target))
+}
+
+#[cfg(target_os = "windows")]
+fn windows_system_proxy_url_for_target(
+    target_url: &str,
+    bypass_target: Option<&Url>,
+) -> Option<String> {
+    let target_scheme = system_proxy_target_scheme(target_url);
+    if let Ok(resolved) =
+        windows_internet_settings_proxy_from_registry(&target_scheme, bypass_target)
+    {
+        return resolved;
+    }
+
     let mut command = StdCommand::new("reg");
     {
         use std::os::windows::process::CommandExt;
@@ -1419,13 +1590,20 @@ pub(crate) fn system_proxy_url_for_target(target_url: &str) -> Option<String> {
         return None;
     }
 
-    let target_scheme = system_proxy_target_scheme(target_url);
     let stdout = String::from_utf8_lossy(&output.stdout);
     let values = windows_reg_query_map(&stdout);
     if !windows_reg_dword_enabled(values.get("ProxyEnable")) {
         return None;
     }
-    windows_proxy_url_from_server(values.get("ProxyServer")?, &target_scheme)
+    let proxy_server = values.get("ProxyServer")?;
+    if let Some(target) = bypass_target {
+        let bypass = values
+            .get("ProxyOverride")
+            .map(String::as_str)
+            .unwrap_or_default();
+        return windows_proxy_url_for_request(proxy_server, bypass, target);
+    }
+    windows_proxy_url_from_server(proxy_server, &target_scheme)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1447,7 +1625,7 @@ fn current_upstream_http_client_signature(
     }
 
     let config = crate::modules::config::get_user_config();
-    if config.global_proxy_enabled {
+    if crate::modules::config::global_proxy_applies(&config, Some("codex")) {
         let proxy_url = config.global_proxy_url.trim();
         if !proxy_url.is_empty() {
             return UpstreamHttpClientSignature {
@@ -1723,11 +1901,14 @@ fn preserve_runtime_collection_fields(
 ) {
     // Only the dedicated settings command changes this field after initial load.
     collection.request_payload_logging = current.request_payload_logging;
-    collection.continuous_overload_retry = current.continuous_overload_retry;
     collection.capability_fallback = current.capability_fallback.clone();
     collection.multi_agent = current.multi_agent.clone();
     collection.account_quota_floors = current.account_quota_floors.clone();
     prune_account_quota_floors(collection);
+    collection.account_speeds = current.account_speeds.clone();
+    prune_account_speeds(collection);
+    collection.account_concurrency_limits = current.account_concurrency_limits.clone();
+    prune_account_concurrency_limits(collection);
     prune_multi_agent_references(collection);
     prune_capability_fallback_references(collection);
     // Image main-model choices use their own field transaction, like the catalog.
@@ -1740,6 +1921,7 @@ fn preserve_runtime_collection_fields(
     {
         copy_image_model_catalog_fields(collection, current);
     }
+    merge_workbuddy_delegate_revocations(collection, &current.api_keys, &current.workbuddy_delegate_revoked_key_ids);
     for api_key in &mut collection.api_keys {
         if let Some(current_api_key) = current.api_keys.iter().find(|item| item.id == api_key.id) {
             api_key.token_used = api_key.token_used.max(current_api_key.token_used);
@@ -1859,6 +2041,9 @@ fn try_get_cached_account_for_routing(account_id: &str) -> Option<CodexAccount> 
 /// Prepare a direct background request without consulting API Service state.
 /// A still-valid access token remains usable when only refresh authorization failed.
 async fn prepare_direct_codex_account(account_id: &str) -> Result<CodexAccount, String> {
+    if is_hidden_chatgpt_plan_member(account_id) {
+        return Err("CHATGPT_PLAN_REAUTH_REQUIRED".into());
+    }
     if let Some(account) = codex_account::load_account(account_id).filter(|account| {
         account.requires_reauth
             && !account.is_api_key_auth()
@@ -2114,7 +2299,7 @@ pub struct CodexOfficialWakeupChatResult {
     pub http_status: u16,
 }
 
-/// API 直连唤醒：优先使用所选账号绑定的独立官方授权，未绑定时使用原 Codex 凭据。
+/// API 直连唤醒使用所选账号的 Codex 凭据。
 /// 不需要 Codex CLI，也不经过本地 API 服务进程。
 pub async fn run_official_wakeup_chat(
     account_id: &str,

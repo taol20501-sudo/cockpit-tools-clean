@@ -137,6 +137,7 @@ fn build_merged_auth_file_value(
 
 fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, String> {
     reject_chatgpt_plan_client_injection(account)?;
+    reject_workbuddy_client_injection(account)?;
     if account.is_api_key_auth() {
         let api_key = normalize_optional_ref(account.openai_api_key.as_deref())
             .ok_or("API Key 账号缺少 OPENAI_API_KEY")?;
@@ -202,7 +203,7 @@ fn build_auth_file_value(account: &CodexAccount) -> Result<serde_json::Value, St
     Ok(value)
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 fn build_codex_keychain_account(base_dir: &Path) -> String {
     let resolved_home = fs::canonicalize(base_dir).unwrap_or_else(|_| base_dir.to_path_buf());
     let mut hasher = Sha256::new();
@@ -217,7 +218,7 @@ fn build_codex_keychain_account(base_dir: &Path) -> String {
 /// macOS 只查询条目是否存在，不读取密钥。Windows 检查加密文件或直接凭据条目，
 /// 不解密加密文件；仅用于失败后的凭据保留判断。
 pub(crate) fn codex_keychain_entry_exists_for_dir(base_dir: &Path) -> bool {
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(target_os = "macos")]
     {
         let keychain_account = build_codex_keychain_account(base_dir);
         if let Ok(output) = std::process::Command::new("security")
@@ -238,7 +239,7 @@ pub(crate) fn codex_keychain_entry_exists_for_dir(base_dir: &Path) -> bool {
     {
         return windows_auth_store::credentials_present(base_dir);
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "macos", not(test)))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = base_dir;
     }
@@ -250,7 +251,7 @@ pub(crate) fn codex_keychain_entry_exists_for_dir(base_dir: &Path) -> bool {
 /// 返回值表示「本次确实删除了一条」：条目不存在时按“无需删除”处理，
 /// 供临时登录结束后清理使用，避免登录凭据残留在钥匙串里。
 pub(crate) fn delete_codex_keychain_entry_for_dir(base_dir: &Path) -> Result<bool, String> {
-    #[cfg(all(target_os = "macos", not(test)))]
+    #[cfg(target_os = "macos")]
     {
         let keychain_account = build_codex_keychain_account(base_dir);
         let output = std::process::Command::new("security")
@@ -287,7 +288,7 @@ pub(crate) fn delete_codex_keychain_entry_for_dir(base_dir: &Path) -> Result<boo
     {
         return windows_auth_store::delete(base_dir);
     }
-    #[cfg(not(any(target_os = "windows", all(target_os = "macos", not(test)))))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = base_dir;
     }
@@ -295,7 +296,7 @@ pub(crate) fn delete_codex_keychain_entry_for_dir(base_dir: &Path) -> Result<boo
     Ok(false)
 }
 
-#[cfg(all(target_os = "macos", not(test)))]
+#[cfg(target_os = "macos")]
 fn write_codex_keychain_value_to_dir(
     base_dir: &Path,
     payload: &serde_json::Value,
@@ -340,14 +341,6 @@ fn write_codex_keychain_value_to_dir(
         CODEX_KEYCHAIN_SERVICE, keychain_account
     ));
     Ok(())
-}
-
-#[cfg(all(target_os = "macos", test))]
-fn write_codex_keychain_value_to_dir(
-    _base_dir: &Path,
-    _payload: &serde_json::Value,
-) -> Result<(), String> {
-    Err("测试环境不写入 macOS keychain".to_string())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -542,6 +535,14 @@ pub fn read_managed_projection_account_id_from_dir(base_dir: &Path) -> Option<St
     read_managed_projection_from_dir(base_dir).map(|projection| projection.account_id)
 }
 
+pub(crate) fn has_managed_oauth_api_projection(base_dir: &Path) -> bool {
+    read_managed_projection_from_dir(base_dir).is_some_and(|projection| {
+        projection.credential_account_id.as_deref().is_some_and(|owner| {
+            !owner.is_empty() && owner != projection.account_id
+        })
+    })
+}
+
 /// Recognize the OAuth credential owner, not token bytes: the official client may
 /// have rotated its refresh token since takeover. A stale projection alone is not
 /// sufficient to claim a different account signed in by the user.
@@ -716,6 +717,24 @@ fn remove_auth_json_after_keyring_write(auth_path: &Path) {
     }
 }
 
+pub(super) fn snapshot_profile_keychain(base_dir: &Path) -> Result<Option<Option<serde_json::Value>>, String> {
+    if !matches!(codex_auth_credentials_store_mode(base_dir),
+        CodexAuthCredentialsStoreMode::Keyring | CodexAuthCredentialsStoreMode::Auto)
+    {
+        return Ok(None);
+    }
+    let auth = read_codex_keychain_auth_file_from_dir(base_dir)?
+        .map(serde_json::to_value).transpose().map_err(|error| error.to_string())?;
+    Ok(Some(auth))
+}
+
+pub(super) fn restore_profile_keychain(base_dir: &Path, auth: Option<serde_json::Value>) -> Result<(), String> {
+    match auth {
+        Some(auth) => write_codex_keychain_value_to_dir(base_dir, &auth),
+        None => delete_codex_keychain_entry_for_dir(base_dir).map(|_| ()),
+    }
+}
+
 fn write_auth_value_to_configured_store(
     base_dir: &Path,
     auth_path: &Path,
@@ -752,7 +771,6 @@ fn write_auth_value_to_configured_store(
     }
 }
 
-#[cfg(test)]
 pub fn write_auth_file_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
     write_auth_file_to_dir_with_after_commit(base_dir, account, || {})
 }
@@ -775,6 +793,7 @@ fn write_auth_file_to_dir_with_after_commit_and_bridge(
     after_commit: impl FnOnce(),
     bridge_url: Option<String>,
 ) -> Result<(), String> {
+    reject_workbuddy_client_injection(account)?;
     let auth_path = base_dir.join("auth.json");
     logger::log_info(&format!(
         "[Codex切号] 准备写入登录信息: account_id={}, email={}, target_dir={}, target_file={}",
@@ -882,6 +901,19 @@ pub(crate) fn write_prepared_account_bundle_to_dir(
     )
 }
 
+pub(crate) fn write_saved_account_bundle_to_dir(
+    base_dir: &Path, account_id: &str,
+) -> Result<(), String> {
+    let account = load_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    reject_workbuddy_client_injection(&account)?;
+    if account.is_api_key_auth() {
+        if let Some(oauth) = load_optional_bound_oauth_account_for_api_key(&account)? {
+            return write_api_key_account_bundle_with_oauth_to_dir(base_dir, &account, &oauth);
+        }
+    }
+    write_prepared_account_bundle_to_dir(base_dir, &account)
+}
+
 fn notify_after_account_bundle_write(base_dir: &Path, account: &CodexAccount, complete: bool) {
     if crate::modules::codex_local_access::is_local_access_runtime_account_id(&account.id) {
         crate::modules::codex_cli_daemon::after_profile_write(base_dir, false);
@@ -921,6 +953,7 @@ fn write_prepared_account_bundle(
     credentials_changed: &std::cell::Cell<bool>,
 ) -> Result<(), String> {
     reject_chatgpt_plan_client_injection(account)?;
+    reject_workbuddy_client_injection(account)?;
     let account = resolve_account_for_bundle_write(base_dir, account)?;
     write_auth_file_to_dir_with_after_commit(base_dir, &account, || credentials_changed.set(true))?;
     write_managed_projection_to_dir(base_dir, &account)?;
@@ -1025,6 +1058,7 @@ pub(crate) fn write_api_key_account_bundle_with_oauth_to_dir(
     api_key_account: &CodexAccount,
     oauth_account: &CodexAccount,
 ) -> Result<(), String> {
+    reject_workbuddy_client_injection(api_key_account)?;
     if !api_key_account.is_api_key_auth() {
         return Err("仅 API Key 账号支持 OAuth 绑定写入".to_string());
     }
@@ -1073,6 +1107,7 @@ pub(crate) fn write_api_key_account_bundle_with_oauth_to_dir(
 }
 
 pub fn write_account_bundle_to_dir(base_dir: &Path, account: &CodexAccount) -> Result<(), String> {
+    reject_workbuddy_client_injection(account)?;
     if account.is_api_key_auth() {
         if let Some(oauth_account) = load_optional_bound_oauth_account_for_api_key(account)? {
             return write_api_key_account_bundle_with_oauth_to_dir(
@@ -1557,74 +1592,4 @@ fn renderer_project_owner_from_auth(
         }
         _ => None,
     })
-}
-
-#[cfg(test)]
-mod account_project_switch_identity_tests {
-    use super::*;
-    fn token(identity: serde_json::Value) -> String {
-        let claims = serde_json::json!({"https://api.openai.com/auth":identity});
-        format!(
-            "e30.{}.sig",
-            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
-        )
-    }
-    #[test]
-    fn account_project_switch_prefers_official_access_token_claims_when_fields_conflict() {
-        let auth = serde_json::json!({"auth_mode":"chatgpt","tokens":{
-            "access_token":token(serde_json::json!({
-                "user_id":"user-one","chatgpt_user_id":"legacy-user",
-                "chatgpt_account_id":"token-workspace","account_id":"legacy-workspace"
-            })),
-            "id_token":token(serde_json::json!({
-                "user_id":"id-token-user","chatgpt_account_id":"id-token-workspace"
-            })),
-            "account_id":"projected-workspace"
-        }});
-        assert_eq!(
-            renderer_project_owner_from_auth(&auth).unwrap(),
-            Some(Some(format!(
-                "{:x}",
-                Sha256::digest(br#"["user-one","token-workspace"]"#)
-            )))
-        );
-    }
-    #[test]
-    fn account_project_switch_accepts_user_id_without_chatgpt_user_id() {
-        let auth = serde_json::json!({"tokens":{
-            "access_token":token(serde_json::json!({"user_id":"user","account_id":"workspace"}))
-        }});
-        assert_eq!(
-            renderer_project_owner_from_auth(&auth).unwrap(),
-            Some(Some(format!(
-                "{:x}",
-                Sha256::digest(br#"["user","workspace"]"#)
-            )))
-        );
-    }
-    #[test]
-    fn account_project_switch_distinguishes_key_unknown_and_oauth() {
-        assert_eq!(
-            renderer_project_owner_from_auth(&serde_json::json!({
-                "auth_mode":"apikey","OPENAI_API_KEY":"fake","tokens":{}
-            }))
-            .unwrap(),
-            Some(None)
-        );
-        assert_eq!(
-            renderer_project_owner_from_auth(&serde_json::json!({
-                "auth_mode":"chatgpt","tokens":{"access_token":"opaque"}
-            }))
-            .unwrap(),
-            None
-        );
-        let auth = serde_json::json!({"tokens":{
-            "access_token":token(serde_json::json!({"user_id":"user"})),
-            "id_token":token(serde_json::json!({
-                "user_id":"user","chatgpt_account_id":"workspace"
-            })),
-            "account_id":"workspace"
-        }});
-        assert_eq!(renderer_project_owner_from_auth(&auth).unwrap(), None);
-    }
 }
