@@ -24,7 +24,8 @@ permissions:
 
 jobs:
   warm:
-    if: github.ref == 'refs/heads/main'
+    # Clean publishes with a separate cache and needs the available macOS runners.
+    if: github.ref == 'refs/heads/main' && github.repository != 'taol20501-sudo/cockpit-tools-clean'
     name: "Warm macOS release dependencies (${{ matrix.target }})"
     runs-on: macos-latest
     timeout-minutes: 120
