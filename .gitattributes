@@ -19,4 +19,7 @@ src/stores/useTopRightAdStore.ts merge=keep-clean
 README.md merge=clean-text
 README.en.md merge=clean-text
 README.pt-br.md merge=clean-text
+README.ko.md merge=clean-text
+src/pages/SettingsPageView.tsx merge=clean-text
 src/utils/apikeyFunLinks.ts merge=clean-text
+src/utils/apikeyFunLinks.test.ts merge=clean-text

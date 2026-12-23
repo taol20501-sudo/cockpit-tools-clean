@@ -24,6 +24,30 @@ test('does not discard unrelated conflicts', () => {
 test('rejects unapproved merge paths', () => {
   assert.throws(() => normalize('text', 'src/App.tsx'), /Unsupported/);
 });
+test('replays December release conflicts with Clean branding and settings preserved', () => {
+  const read = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' });
+  for (const file of ['README.md', 'README.en.md', 'src/pages/SettingsPageView.tsx']) {
+    const merged = mergeText(read('b5190aed', file), read('fffa5928', file), read('bb68502ad', file), file);
+    assert.ok(!/register\?aff=|docs\/DONATE/.test(merged));
+    if (file.startsWith('README')) {
+      assert.ok(merged.includes('taol20501-sudo/cockpit-tools-clean/releases'));
+      assert.ok(!merged.includes('jlcodes99/cockpit-tools/releases'));
+    } else {
+      assert.ok(merged.includes('taol20501-sudo/cockpit-tools-clean/issues'));
+      assert.ok(!merged.includes("t('settings.about.sponsor"));
+      assert.ok(merged.includes('webdavAllowedDomains'));
+    }
+  }
+});
+test('normalizes the upstream referral assertion without removing new provider tests', () => {
+  const input = "assert.equal(APIKEY_FUN_REGISTER_URL,'https://apikey.fan/register?aff=cockpit');\nassert.equal(applyRelayRoutes(next),true);\n";
+  assert.equal(normalize(input, 'src/utils/apikeyFunLinks.test.ts'), "assert.equal(APIKEY_FUN_REGISTER_URL,'https://apikey.fan');\nassert.equal(applyRelayRoutes(next),true);\n");
+});
+test('requires review for changed upstream license terms', () => {
+  const base = '# Cockpit Tools\n\nA **universal app**\n\n## Installation Guide\nOriginal download\n\n## License\nOriginal license\n';
+  const current = base.replace('# Cockpit Tools', '# Cockpit Tools Clean');
+  assert.throws(() => mergeText(base, current, base.replace('Original license', 'Changed license'), 'README.en.md'), /Upstream license changed/);
+});
 test('replays the real September upstream conflicts without losing Clean changes', () => {
   const read = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' });
   for (const file of ['README.md', 'README.en.md', 'src/utils/apikeyFunLinks.ts']) {

@@ -122,17 +122,23 @@ function getStringFromRawJson(raw: Record<string, unknown>, key: string): string
 export function resolveUpdaterDownloadUrl(
   version: string,
   rawJson?: Record<string, unknown>,
+  windowsPortable = false,
 ): string {
+  if (windowsPortable) {
+    const tag = encodeURIComponent(version.trim().replace(/^v/, ''));
+    // Clean publishes installers rather than portable archives.
+    return tag ? `${GITHUB_RELEASE_TAG_BASE_URL}${tag}` : 'https://github.com/taol20501-sudo/cockpit-tools-clean/releases/latest';
+  }
   const raw = rawJson ?? {};
   const preferredKeys = ['html_url', 'download_url', 'url', 'details_url'];
   for (const key of preferredKeys) {
     const url = getStringFromRawJson(raw, key);
-    if (url) {
+    if (url.startsWith('https://github.com/taol20501-sudo/cockpit-tools-clean/releases/')) {
       return url;
     }
   }
 
-  const safeVersion = version.trim();
+  const safeVersion = version.trim().replace(/^v/, '');
   if (!safeVersion) {
     return 'https://github.com/taol20501-sudo/cockpit-tools-clean/releases/latest';
   }

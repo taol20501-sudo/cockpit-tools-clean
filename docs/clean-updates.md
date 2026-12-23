@@ -13,6 +13,9 @@ do not override these Clean safeguards.
 - Known sponsor sections in the top-level READMEs and referral parameters in
   the APIKEY registration constant are normalized before a three-way merge.
   Upstream domain changes and ordinary documentation changes still merge.
+  Clean branding, supported platforms, installation and license sections are
+  preserved. The settings credit-button block and referral test assertions are
+  normalized while retaining new settings and provider routing behavior.
   Disabled sponsor/advertisement stores remain Clean-owned. These rules replay
   the September 2026 conflicts in regression tests; unrelated conflicts still stop.
 - All `gh` operations in the sync job use `GH_REPO: ${{ github.repository }}`.
