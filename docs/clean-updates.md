@@ -27,8 +27,12 @@ do not override these Clean safeguards.
   A matching version number alone is insufficient.
 - The release stays in draft while packages and checksums are built. After
   publication, the workflow verifies the same public URLs used by the app.
-- An incomplete release triggers `Release` on Clean main unless main already
-  has an active release run. The workflow builds and uploads installers;
+- A missing release triggers `Release` on Clean main unless main already
+  has an active release run. For a failed draft on exactly the same commit,
+  scheduled sync retries failed jobs only (up to twice within six days).
+  It starts a fresh build after that or when the commit changes. A published
+  release that fails validation requires review and is never overwritten.
+  The workflow builds and uploads installers;
   maintainers do not need to download, extract or re-upload upstream installers.
 - Starting with v1.3.61, only Windows EXE/MSI and macOS packages are published.
   Starting with v1.6.6, the two architecture-specific macOS builds replace the

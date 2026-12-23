@@ -128,29 +128,31 @@ jobs:
           version="$(node -p "require('./package.json').version")"
           tag="v${version}"
           check_dir="$(mktemp -d)"
-          release_complete=false
-          release_run_count="$(
-            gh run list \
-              --workflow release.yml \
-              --branch main \
-              --limit 20 \
-              --json status \
-              --jq '[.[] | select(.status != "completed")] | length'
-          )"
-
-          if gh release view "${tag}" --json tagName,isDraft,isPrerelease,assets > "${check_dir}/release.json" 2>/dev/null && \
-             gh release download "${tag}" --pattern latest.json --dir "${check_dir}" --clobber > /dev/null 2>&1; then
-            if node scripts/release/check_clean_release.cjs "${version}" "${GH_REPO}" \
-                 "${check_dir}/release.json" "${check_dir}/latest.json"; then
-              release_complete=true
-            fi
+          gh run list --workflow release.yml --branch main --limit 20 \
+            --json databaseId,status,conclusion,event,headSha,createdAt,attempt > "${check_dir}/runs.json"
+          if gh release view "${tag}" --json tagName,isDraft,isPrerelease,assets,targetCommitish > "${check_dir}/view.json" 2> "${check_dir}/view.err"; then
+            mv "${check_dir}/view.json" "${check_dir}/release.json"
+          elif ! grep -qi 'release not found' "${check_dir}/view.err"; then
+            cat "${check_dir}/view.err" >&2
+            exit 1
           fi
-
-          if [ "${release_complete}" = "true" ]; then
+          plan="$(node scripts/release/plan_clean_recovery.cjs "${check_dir}/runs.json" \
+            "${check_dir}/release.json" "${tag}" "$(git rev-parse HEAD)")"
+          if [ "${plan}" = "busy" ]; then
+            echo "A Clean release is already queued or building; no duplicate release was dispatched." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${plan}" = "review" ]; then
+            # A public release must not be overwritten following a download error.
+            gh release download "${tag}" --pattern latest.json --dir "${check_dir}"
+            node scripts/release/check_clean_release.cjs "${version}" "${GH_REPO}" \
+              "${check_dir}/release.json" "${check_dir}/latest.json"
             echo "Clean release ${tag} already has a complete updater manifest." >> "$GITHUB_STEP_SUMMARY"
-          elif [ "${release_run_count}" -gt 0 ]; then
-            echo "Clean release ${tag} is already queued or building; no duplicate release was dispatched." >> "$GITHUB_STEP_SUMMARY"
-          else
+          elif [[ "${plan}" =~ ^[0-9]+$ ]]; then
+            gh run rerun "${plan}" --failed --repo "${GH_REPO}"
+            echo "Retrying only failed jobs for Clean ${tag} (run ${plan})." >> "$GITHUB_STEP_SUMMARY"
+          elif [ "${plan}" = "fresh" ]; then
             gh workflow run release.yml --ref main --repo "${GH_REPO}"
             echo "Dispatched Clean release ${tag}; its signed updater assets were incomplete or missing." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::Invalid release recovery plan"
+            exit 1
           fi
