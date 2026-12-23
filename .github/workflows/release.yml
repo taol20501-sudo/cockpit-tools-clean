@@ -583,6 +583,9 @@ jobs:
           node scripts/release/upload_release_assets.cjs "v${VERSION}" latest.json
   upload-checksums:
     name: 🔗 Publish SHA256SUMS
+    # The verified Windows reuse path has a deliberately skipped ancestor.
+    # Check direct dependencies explicitly rather than inheriting its skip.
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.finalize-legacy-latest.result == 'success' }}
     needs:
       - prepare-release
       - finalize-legacy-latest
@@ -634,6 +637,7 @@ jobs:
 
   publish-release:
     name: 🚀 Publish verified Clean release
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' && needs.finalize-legacy-latest.result == 'success' && needs.upload-checksums.result == 'success' }}
     needs:
       - prepare-release
       - finalize-legacy-latest

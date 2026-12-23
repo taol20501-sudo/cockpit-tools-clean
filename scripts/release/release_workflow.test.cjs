@@ -83,6 +83,20 @@ test("draft resumption verifies matching source and signed Windows assets before
   assert.doesNotMatch(workflow, /build-macos-universal/);
 });
 
+test("a verified Windows skip cannot silently skip checksums or publication", () => {
+  for (const [job, next] of [["upload-checksums", "publish-release"], ["publish-release", "update-homebrew-cask"]]) {
+    const body = jobBody(job, next);
+    const condition = body.match(/^    if: (.+)$/m)?.[1];
+    assert.ok(condition?.includes("!cancelled()"), job);
+    const dependencies = ["prepare-release", "finalize-legacy-latest"];
+    if (job === "publish-release") dependencies.push("upload-checksums");
+    for (const dependency of dependencies) {
+      assert.ok(condition.includes(`needs.${dependency}.result == 'success'`), dependency);
+    }
+    assert.doesNotMatch(condition, /\|\||always\(\)/);
+  }
+});
+
 function runPublishJob(overrides = {}) {
   const scripts = shellScripts(jobBody("publish-release", "update-homebrew-cask"));
   assert.equal(scripts.length, 2, "expected publication and verification shell steps");
