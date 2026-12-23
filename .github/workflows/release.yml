@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      resume_windows_from:
+        description: 'Optional source commit of signed Windows packages already uploaded to this draft'
+        type: string
+        required: false
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,11 +24,14 @@ jobs:
       contents: write
     outputs:
       version: ${{ steps.app_version.outputs.VERSION }}
+      reuse_windows: ${{ steps.resume.outputs.reuse_windows }}
     env:
       GH_REPO: ${{ github.repository }}
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: ⚙️ Node.js setup
         uses: actions/setup-node@v4
@@ -54,6 +62,36 @@ jobs:
 
       - name: Verify Clean edition invariants
         run: node scripts/verify-clean-edition.cjs
+
+      - name: Verify reusable Windows draft packages
+        id: resume
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RESUME_FROM: ${{ inputs.resume_windows_from }}
+          VERSION: ${{ steps.app_version.outputs.VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${RESUME_FROM}" ]; then
+            echo 'reuse_windows=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "${RESUME_FROM}" =~ ^[a-f0-9]{40}$ ]]
+          git merge-base --is-ancestor "${RESUME_FROM}" HEAD
+          # Any executable source, dependency or resource change invalidates reuse.
+          git diff --exit-code "${RESUME_FROM}" HEAD -- . \
+            ':(exclude).github/workflows/**' \
+            ':(exclude)scripts/release/verify_reused_windows.cjs' \
+            ':(exclude)scripts/release/release_workflow.test.cjs' \
+            ':(exclude)docs/clean-updates.md'
+          gh release view "v${VERSION}" --json isDraft,targetCommitish \
+            | jq -e --arg source "${RESUME_FROM}" '.isDraft and .targetCommitish == $source'
+          mkdir -p resume-assets
+          gh release download "v${VERSION}" --dir resume-assets \
+            --pattern '*_x64-setup.exe*' --pattern '*_x64_en-US.msi*' \
+            --pattern 'latest-windows-x86_64-*.json'
+          node scripts/release/verify_reused_windows.cjs resume-assets "${VERSION}"
+          echo 'reuse_windows=true' >> "$GITHUB_OUTPUT"
 
       - name: 📝 Build bilingual release notes from changelog
         shell: bash
@@ -166,6 +204,7 @@ jobs:
   build-windows:
     name: "🏗️ Build: Windows"
     needs: prepare-release
+    if: needs.prepare-release.outputs.reuse_windows != 'true'
     runs-on: windows-latest
     permissions:
       contents: write
@@ -263,7 +302,7 @@ jobs:
     # Parallel with Windows / macOS Intel after prepare (no hard platform deps).
     needs:
       - prepare-release
-    runs-on: macos-latest
+    runs-on: macos-15
     permissions:
       contents: write
     env:
@@ -363,7 +402,7 @@ jobs:
     # Parallel with Windows / macOS Apple Silicon after prepare.
     needs:
       - prepare-release
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     permissions:
       contents: write
     env:
@@ -458,93 +497,15 @@ jobs:
             --output-dir "target-manifests"
           node scripts/release/upload_release_assets.cjs "v${VERSION}" target-manifests/*.json
 
-  build-macos-universal:
-    name: "🏗️ Build: macOS Universal"
-    # Universal builds both architectures from source and can run in parallel.
-    needs:
-      - prepare-release
-    runs-on: macos-latest
-    permissions:
-      contents: write
-    env:
-      GH_REPO: ${{ github.repository }}
-      VERSION: ${{ needs.prepare-release.outputs.version }}
-    steps:
-      - name: 📥 Checkout repository
-        uses: actions/checkout@v4
-
-      - name: 🦀 Rust setup
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: 🦀 Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          key: macos-universal-release
-
-      - name: ⚙️ Node.js setup
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: "npm"
-
-      - name: 📦 Install frontend dependencies
-        run: npm ci --no-audit --no-fund
-
-      - name: 🔄 Sync versions
-        run: npm run sync-version
-
-      - name: 💾 Cache Tauri tooling
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/tauri
-          key: tauri-deps-macos-latest-universal-${{ hashFiles('package-lock.json', '**/Cargo.toml') }}
-          restore-keys: |
-            tauri-deps-macos-latest-universal-
-
-      - name: 🏗️ Build macOS Universal app
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: |
-          set -euo pipefail
-          node scripts/tauri.cjs build --ci --target universal-apple-darwin
-
-      - name: 📦 Stage macOS Universal assets
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/release/stage_release_assets.cjs \
-            --platform macos \
-            --mac-arch universal \
-            --assets-dir "target/universal-apple-darwin/release/bundle" \
-            --output-dir "release-assets"
-
-      - name: 📤 Upload macOS Universal assets
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          TAG="v${VERSION}"
-          shopt -s nullglob
-          ASSETS=(release-assets/*)
-          test "${#ASSETS[@]}" -gt 0
-          node scripts/release/upload_release_assets.cjs "${TAG}" "${ASSETS[@]}"
-          echo "Uploaded ${#ASSETS[@]} macOS Universal assets"
-
   finalize-legacy-latest:
     name: 🏁 Finalize Legacy Updater Manifest
-    # Wait for every platform build so latest.json is complete.
+    # A skipped Windows build is allowed only after the prepare job verified its draft packages.
+    if: ${{ !cancelled() && needs.prepare-release.result == 'success' && (needs.build-windows.result == 'success' || (needs.build-windows.result == 'skipped' && needs.prepare-release.outputs.reuse_windows == 'true')) && needs.build-macos-aarch64.result == 'success' && needs.build-macos-x86_64.result == 'success' }}
     needs:
       - prepare-release
       - build-windows
       - build-macos-aarch64
       - build-macos-x86_64
-      - build-macos-universal
     runs-on: ubuntu-latest
     permissions:
       contents: write

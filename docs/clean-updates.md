@@ -31,12 +31,18 @@ do not override these Clean safeguards.
   has an active release run. The workflow builds and uploads installers;
   maintainers do not need to download, extract or re-upload upstream installers.
 - Starting with v1.3.61, only Windows EXE/MSI and macOS packages are published.
+  Starting with v1.6.6, the two architecture-specific macOS builds replace the
+  redundant universal archive. Both macOS update targets remain supported.
   Linux packages and Linux updater entries are omitted; historical releases remain intact.
   Retain signatures, target manifests and checksums: they support secure automatic updates.
   Packages are built from Clean source using the existing repository signing secrets.
   Never commit or print the private signing key.
 - Each Release ends with the original project attribution, unofficial modified
   edition notice and license information. Keep LICENSE and NOTICE intact.
+- If macOS runners are unavailable after Windows packages have been uploaded,
+  a manual release can resume the existing draft with `resume_windows_from`
+  set to its source commit. The workflow checks the source diff and verifies
+  the Windows installer signatures before allowing reuse.
 
 ## Recovery
 

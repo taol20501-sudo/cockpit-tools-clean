@@ -50,8 +50,7 @@ test("every release upload uses the draft-safe retry helper", () => {
   for (const [job, next] of [
     ["build-windows", "build-macos-aarch64"],
     ["build-macos-aarch64", "build-macos-x86_64"],
-    ["build-macos-x86_64", "build-macos-universal"],
-    ["build-macos-universal", "finalize-legacy-latest"],
+    ["build-macos-x86_64", "finalize-legacy-latest"],
     ["finalize-legacy-latest", "upload-checksums"],
     ["upload-checksums", "publish-release"],
   ]) {
@@ -67,11 +66,21 @@ test("Clean builds only Windows and macOS and stages all supported installers", 
   assert.match(jobBody("build-windows", "build-macos-aarch64"), /windows-x86_64-msi,windows-x86_64-nsis/);
   for (const [job, next, target] of [
     ["build-macos-aarch64", "build-macos-x86_64", "aarch64-apple-darwin"],
-    ["build-macos-x86_64", "build-macos-universal", "x86_64-apple-darwin"],
-    ["build-macos-universal", "finalize-legacy-latest", "universal-apple-darwin"],
+    ["build-macos-x86_64", "finalize-legacy-latest", "x86_64-apple-darwin"],
   ]) {
     assert.ok(jobBody(job, next).includes(`node scripts/tauri.cjs build --ci --target ${target}`));
   }
+});
+
+test("draft resumption verifies matching source and signed Windows assets before skipping their rebuild", () => {
+  const prepare = jobBody("prepare-release", "build-windows");
+  assert.match(prepare, /git diff --exit-code "\$\{RESUME_FROM\}" HEAD/);
+  assert.match(prepare, /\.isDraft and \.targetCommitish == \$source/);
+  assert.match(prepare, /node scripts\/release\/verify_reused_windows\.cjs resume-assets/);
+  assert.match(jobBody("build-windows", "build-macos-aarch64"), /reuse_windows != 'true'/);
+  const finalize = jobBody("finalize-legacy-latest", "upload-checksums");
+  assert.match(finalize, /needs\.build-windows\.result == 'skipped' && needs\.prepare-release\.outputs\.reuse_windows == 'true'/);
+  assert.doesNotMatch(workflow, /build-macos-universal/);
 });
 
 function runPublishJob(overrides = {}) {
