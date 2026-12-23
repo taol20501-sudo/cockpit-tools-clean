@@ -106,6 +106,9 @@ jobs:
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Clean merge regression fixtures replay actual upstream commits.
+          fetch-depth: 0
 
       - name: ⚙️ Node.js setup
         uses: actions/setup-node@v4
