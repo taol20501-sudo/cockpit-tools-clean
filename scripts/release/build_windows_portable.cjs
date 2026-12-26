@@ -200,11 +200,24 @@ function buildWindowsPortableArchive({ releaseDir, outputDir, version, executabl
   const releaseRoot = path.resolve(releaseDir);
   const executablePath = findExecutable(releaseRoot, executable && path.resolve(executable));
   const files = collectPortableFiles({ releaseDir: releaseRoot, executablePath });
-  const archiveRoot = `Cockpit.Tools_${version}_x64-portable`;
+  const archiveRoot = `Cockpit.Tools.Clean_${version}_x64-portable`;
   const entries = files.map((file) => ({
     sourcePath: file.sourcePath,
     archivePath: path.join(archiveRoot, file.archivePath),
   }));
+  // Mirror Tauri's explicit destination paths, including helper scripts,
+  // menu icons and third-party license files outside the resources directory.
+  const root = path.resolve(__dirname, '../..');
+  const { resources } = require('../../src-tauri/tauri.conf.json').bundle;
+  for (const [source, dest] of Object.entries(resources)) {
+    if (!/^(scripts|native-menu-icons|licenses)\/[\w.-]+$/.test(dest) || dest.includes('..')) {
+      throw new Error('Review unexpected portable resource: ' + dest);
+    }
+    entries.push({ sourcePath: path.resolve(root, 'src-tauri', source), archivePath: path.join(archiveRoot, dest) });
+  }
+  for (const name of ['LICENSE', 'NOTICE']) {
+    entries.push({ sourcePath: path.join(root, name), archivePath: path.join(archiveRoot, name) });
+  }
   entries.push({
     archivePath: path.join(archiveRoot, 'cockpit-portable'),
     content: Buffer.alloc(0),
@@ -212,7 +225,7 @@ function buildWindowsPortableArchive({ releaseDir, outputDir, version, executabl
   entries.push({
     archivePath: path.join(archiveRoot, 'README.txt'),
     content: Buffer.from(
-      'Cockpit Tools portable edition\r\n\r\n' +
+      'Cockpit Tools Clean portable edition (unofficial modification; see NOTICE)\r\n\r\n' +
       `Extract this folder and run ${path.basename(executablePath)}.\r\n` +
         'To update, download the new portable ZIP and extract all files together.\r\n' +
         'Windows 10/11 with Microsoft Edge WebView2 Runtime is required.\r\n' +

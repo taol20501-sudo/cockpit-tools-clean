@@ -48,6 +48,15 @@ test('requires review for changed upstream license terms', () => {
   const current = base.replace('# Cockpit Tools', '# Cockpit Tools Clean');
   assert.throws(() => mergeText(base, current, base.replace('Original license', 'Changed license'), 'README.en.md'), /Upstream license changed/);
 });
+test('replays the 1.6.9 settings switch refactor without restoring promotional credits', () => {
+  const file = 'src/pages/SettingsPageView.tsx';
+  const read = ref => execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' });
+  const merged = mergeText(read('9a54ea1c7'), read('85fd31a53'), read('115445824'), file);
+  assert.match(merged, /<ReleaseMarkdown markdown=\{item.markdown\}/);
+  assert.match(merged, /<Switch/);
+  assert.ok(merged.includes('taol20501-sudo/cockpit-tools-clean/issues'));
+  assert.doesNotMatch(merged, /docs\/DONATE|settings\.about\.sponsor/);
+});
 test('replays the real September upstream conflicts without losing Clean changes', () => {
   const read = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' });
   for (const file of ['README.md', 'README.en.md', 'src/utils/apikeyFunLinks.ts']) {

@@ -22,7 +22,9 @@ function normalize(text, file) {
     const cleaned = value.replace(/^[ \t]*<button className="credit-item" onClick=\{\(\) => openLink\('https:\/\/github\.com\/jlcodes99(?:\/cockpit-tools(?:\/blob\/main\/docs\/DONATE\.md)?)?'\)\}>\n[\s\S]*?^[ \t]*<\/button>\s*\n/gm, '')
       .replace('https://github.com/jlcodes99/cockpit-tools/issues', 'https://github.com/taol20501-sudo/cockpit-tools-clean/issues')
       .replace(/(<div className="credits-list">)\n(?:[ \t]*\n)+/g, '$1\n');
-    return cleaned.replace(/^import \{ ([^\n]+) \} from 'lucide-react';$/m, (line, icons) => {
+    // Clean previously stripped trailing spaces from JSX. Normalize all three
+    // inputs so a later control replacement does not conflict with that trim.
+    return cleaned.replace(/[ \t]+$/gm, '').replace(/^import \{ ([^\n]+) \} from 'lucide-react';$/m, (line, icons) => {
         const body = cleaned.replace(line, '');
         const names = icons.split(', ').filter((name) => !['Github', 'User', 'Heart'].includes(name) || new RegExp(`\\b${name}\\b`).test(body));
         return `import { ${names.join(', ')} } from 'lucide-react';`;

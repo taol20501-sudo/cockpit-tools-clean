@@ -41,18 +41,6 @@ function getUpdaterReleaseHighlights(version: string, language: string): string 
   return language.toLowerCase().startsWith('zh') ? highlights.zh : highlights.en;
 }
 
-export function getUpdaterReleaseHighlightLines(
-  version: string,
-  language: string,
-): string[] {
-  const highlights = getUpdaterReleaseHighlights(version, language);
-  return highlights
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line.startsWith('- '))
-    .map((line) => line.slice(2));
-}
-
 export function parseUpdaterReleaseNotes(notes?: string): ParsedUpdaterReleaseNotes {
   const normalized = normalizeNotes(notes);
   if (!normalized) {
@@ -125,9 +113,13 @@ export function resolveUpdaterDownloadUrl(
   windowsPortable = false,
 ): string {
   if (windowsPortable) {
-    const tag = encodeURIComponent(version.trim().replace(/^v/, ''));
-    // Clean publishes installers rather than portable archives.
-    return tag ? `${GITHUB_RELEASE_TAG_BASE_URL}${tag}` : 'https://github.com/taol20501-sudo/cockpit-tools-clean/releases/latest';
+    const tag = version.trim().replace(/^v/, '');
+    const [major, minor, patch] = tag.split('.').map(Number);
+    if (/^\d+\.\d+\.\d+$/.test(tag) &&
+        (major > 1 || (major === 1 && (minor > 6 || (minor === 6 && patch >= 9))))) {
+      return `https://github.com/taol20501-sudo/cockpit-tools-clean/releases/download/v${tag}/Cockpit.Tools.Clean_${tag}_x64-portable.zip`;
+    }
+    return tag ? `${GITHUB_RELEASE_TAG_BASE_URL}${encodeURIComponent(tag)}` : 'https://github.com/taol20501-sudo/cockpit-tools-clean/releases/latest';
   }
   const raw = rawJson ?? {};
   const preferredKeys = ['html_url', 'download_url', 'url', 'details_url'];

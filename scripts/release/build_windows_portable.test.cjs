@@ -31,12 +31,15 @@ test('builds a portable archive with the executable, resources and loader DLL', 
     outputDir,
     version: '1.2.3',
   });
-  assert.equal(path.basename(archivePath), 'Cockpit.Tools_1.2.3_x64-portable.zip');
+  assert.equal(path.basename(archivePath), 'Cockpit.Tools.Clean_1.2.3_x64-portable.zip');
   const archive = fs.readFileSync(archivePath).toString('latin1');
-  assert.match(archive, /Cockpit\.Tools_1\.2\.3_x64-portable\/cockpit_tools\.exe/);
-  assert.match(archive, /Cockpit\.Tools_1\.2\.3_x64-portable\/cockpit-cli-bundled\.exe/);
-  assert.match(archive, /Cockpit\.Tools_1\.2\.3_x64-portable\/resources\/sidecar\.exe/);
-  assert.match(archive, /Cockpit\.Tools_1\.2\.3_x64-portable\/README\.txt/);
-  assert.match(archive, /Cockpit\.Tools_1\.2\.3_x64-portable\/cockpit-portable/);
+  assert.match(archive, /Cockpit\.Tools\.Clean_1\.2\.3_x64-portable\/cockpit_tools\.exe/);
+  assert.match(archive, /Cockpit\.Tools\.Clean_1\.2\.3_x64-portable\/cockpit-cli-bundled\.exe/);
+  assert.match(archive, /Cockpit\.Tools\.Clean_1\.2\.3_x64-portable\/resources\/sidecar\.exe/);
+  assert.match(archive, /Cockpit\.Tools\.Clean_1\.2\.3_x64-portable\/README\.txt/);
+  assert.match(archive, /Cockpit\.Tools\.Clean_1\.2\.3_x64-portable\/cockpit-portable/);
+  for (const name of ['NOTICE', 'LICENSE', 'licenses/CLIProxyAPI.txt', 'scripts/claude-desktop-auth-helper.cjs', 'native-menu-icons/codex.svg']) {
+    assert.ok(archive.includes('Cockpit.Tools.Clean_1.2.3_x64-portable/' + name), name);
+  }
   assert.doesNotMatch(archive, /cockpit-cliproxy/);
 });

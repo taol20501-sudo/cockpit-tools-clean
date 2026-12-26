@@ -53,7 +53,7 @@ A brand new visual dashboard providing a one-stop status overview:
 - **One account list**: Open the launch dialog from an account and choose Antigravity, Antigravity IDE, or the official CLI (`agy`). Switch accounts on its own or launch after switching. The CLI supports a working directory.
 - **Shared sign-in**: Starting with IDE 2.6, the default IDE, the App in system credential mode, and `agy` using Google sign-in can share credentials. Older IDE versions use a separate local sign-in.
 - **Separate CLI sign-in** — Choose an account → Antigravity CLI → **Use a separate CLI sign-in** → **Launch separately**. Keep account A on desktop while running B and C in separate official `agy` sessions (1.5.22 or newer). Each account has its own home folder, settings, history and local sign-in file. You can still choose the working directory. Moving an account to the recycle bin attempts to remove its sign-in file, leaving history and running processes alone. Shared sign-in remains the default.
-- **Multiple Import Methods**: OAuth, Refresh Token, Plugin Sync
+- **Import accounts** using OAuth, refresh tokens, or plugin sync. Cockpit detects the sign-in method for each pasted token, text row, or JSON entry. It uses the official `agy` CLI to refresh and verify each account. If the CLI is missing or outdated, Cockpit submits legacy or unmarked tokens to Google OAuth and retrieves the account email from Google after a successful refresh. Unified sign-in still requires `agy`.
 - **Wake-up Tasks**: Schedule AI model wake-ups to trigger quota reset cycles in advance
 
 > ![Antigravity IDE Accounts](docs/images/antigravity_list.png)
@@ -384,7 +384,7 @@ Notes:
 Go to the [Cockpit Tools Clean Releases page](https://github.com/taol20501-sudo/cockpit-tools-clean/releases) to download the package for your system:
 
 *   **macOS**: `.dmg` (Apple Silicon & Intel)
-*   **Windows**: `.msi` (Recommended) or `.exe`
+*   **Windows**: x64 EXE / MSI, ARM64 EXE, or x64 portable ZIP. Extract the entire ZIP and run `cockpit-tools.exe`. Update the portable edition by extracting a new ZIP. Accounts and settings remain in the Windows user profile.
 *   **Linux**: historical packages only; new Clean releases no longer build Linux packages or provide Linux automatic updates.
 
 ### Homebrew note (macOS)

@@ -10,7 +10,8 @@ test('builds only Windows/macOS entries and compatibility aliases', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'clean-release-test-'));
   try {
     const names = ['Cockpit.Tools.Clean_aarch64.app.tar.gz', 'Cockpit.Tools.Clean_x64.app.tar.gz',
-      'Cockpit.Tools.Clean_1.3.61_x64_en-US.msi', 'Cockpit.Tools.Clean_1.3.61_x64-setup.exe'];
+      'Cockpit.Tools.Clean_1.3.61_x64_en-US.msi', 'Cockpit.Tools.Clean_1.3.61_x64-setup.exe',
+      'Cockpit.Tools.Clean_1.3.61_arm64-setup.exe'];
     for (const name of names) {
       fs.writeFileSync(path.join(dir, name), 'installer');
       fs.writeFileSync(path.join(dir, name + '.sig'), 'signature');

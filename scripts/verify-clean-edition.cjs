@@ -80,6 +80,8 @@ expectIncludes(gitAttributes, 'announcements.json merge=keep-clean', '.gitattrib
 expectIncludes(gitAttributes, '.github/workflows/release.yml merge=keep-clean', '.gitattributes');
 expectIncludes(gitAttributes, 'src/stores/useSponsorStore.ts merge=keep-clean', '.gitattributes');
 expectIncludes(gitAttributes, 'README.md merge=clean-text', '.gitattributes');
+expectIncludes(gitAttributes, 'src/pages/SettingsPageView.tsx merge=clean-text', '.gitattributes');
+expectIncludes(gitAttributes, 'src/stores/useTopRightAdStore.ts merge=keep-clean', '.gitattributes');
 expectIncludes(syncWorkflow, 'git config merge.clean-text.driver', '.github/workflows/sync-upstream.yml');
 expectIncludes(syncWorkflow, 'node scripts/verify-clean-edition.cjs', '.github/workflows/sync-upstream.yml');
 expectIncludes(syncWorkflow, 'git push origin "HEAD:refs/heads/main"', '.github/workflows/sync-upstream.yml');
@@ -142,6 +144,12 @@ expectExcludes(settingsView, "t('settings.about.sponsor", 'src/pages/SettingsPag
 expectExcludes(settingsPage, 'jlcodes99/cockpit-tools/blob/main/docs/DONATE', 'src/pages/SettingsPage.tsx');
 expectExcludes(updaterNotes, 'jlcodes99/cockpit-tools/releases', 'src/utils/updaterReleaseNotes.ts');
 expectIncludes(updaterNotes, 'taol20501-sudo/cockpit-tools-clean/releases', 'src/utils/updaterReleaseNotes.ts');
+expectIncludes(updaterNotes, 'Cockpit.Tools.Clean_${tag}_x64-portable.zip', 'src/utils/updaterReleaseNotes.ts');
+expectIncludes(releaseWorkflow, 'windows-aarch64-nsis', '.github/workflows/release.yml');
+expectIncludes(releaseWorkflow, 'build_windows_portable.cjs', '.github/workflows/release.yml');
+expectIncludes(desktopAnnouncement, 'sponsor_module: None', 'src-tauri/src/modules/announcement.rs');
+expectIncludes(topRightStore, 'ads: []', 'src/stores/useTopRightAdStore.ts');
+expectIncludes(sponsorStore, 'sponsorModule: null', 'src/stores/useSponsorStore.ts');
 expectExcludes(topRightStore, 'topRightAdService', 'src/stores/useTopRightAdStore.ts');
 expectIncludes(topRightStore, 'localStorage.removeItem', 'src/stores/useTopRightAdStore.ts');
 expectExcludes(sponsorStore, 'sponsorService', 'src/stores/useSponsorStore.ts');

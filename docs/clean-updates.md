@@ -37,6 +37,9 @@ do not override these Clean safeguards.
 - Starting with v1.3.61, only Windows EXE/MSI and macOS packages are published.
   Starting with v1.6.6, the two architecture-specific macOS builds replace the
   redundant universal archive. Both macOS update targets remain supported.
+  From v1.6.9 Windows ARM64 receives its own NSIS installer and updater
+  manifest. The signed x64 portable ZIP is for manual extraction only. It
+  must never be used as the update payload for an installed application.
   Linux packages and Linux updater entries are omitted; historical releases remain intact.
   Retain signatures, target manifests and checksums: they support secure automatic updates.
   Packages are built from Clean source using the existing repository signing secrets.

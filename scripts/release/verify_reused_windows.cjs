@@ -26,13 +26,20 @@ function verifySignature(publicKey, signature, digest) {
 if (require.main === module) {
   const [dir, version] = process.argv.slice(2);
   assert.equal(config.version, version);
-  for (const [target, suffix] of [['windows-x86_64-nsis', 'x64-setup.exe'], ['windows-x86_64-msi', 'x64_en-US.msi']]) {
+  for (const [target, suffix] of [
+    ['windows-x86_64-nsis', 'x64-setup.exe'],
+    ['windows-x86_64-msi', 'x64_en-US.msi'],
+    ['windows-aarch64-nsis', 'arm64-setup.exe'],
+    [null, 'x64-portable.zip'],
+  ]) {
     const name = `Cockpit.Tools.Clean_${version}_${suffix}`;
-    const manifest = JSON.parse(fs.readFileSync(path.join(dir, `latest-${target}.json`), 'utf8'));
     const signature = fs.readFileSync(path.join(dir, name + '.sig'), 'utf8').trim();
-    assert.equal(manifest.version, version);
-    assert.equal(manifest.url, `https://github.com/taol20501-sudo/cockpit-tools-clean/releases/download/v${version}/${name}`);
-    assert.equal(manifest.signature.trim(), signature);
+    if (target) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, `latest-${target}.json`), 'utf8'));
+      assert.equal(manifest.version, version);
+      assert.equal(manifest.url, `https://github.com/taol20501-sudo/cockpit-tools-clean/releases/download/v${version}/${name}`);
+      assert.equal(manifest.signature.trim(), signature);
+    }
     const digest = crypto.createHash('blake2b512').update(fs.readFileSync(path.join(dir, name))).digest();
     verifySignature(config.plugins.updater.pubkey, signature, digest);
     console.log(`Verified reusable signed Windows asset: ${name}`);

@@ -13,9 +13,13 @@ function fixture() {
     'darwin-x86_64-app': 'Cockpit.Tools.Clean_x64.app.tar.gz',
     'windows-x86_64-msi': 'Cockpit.Tools.Clean_1.3.49_x64_en-US.msi',
     'windows-x86_64-nsis': 'Cockpit.Tools.Clean_1.3.49_x64-setup.exe',
+    'windows-aarch64-nsis': 'Cockpit.Tools.Clean_1.3.49_arm64-setup.exe',
   };
   const manifest = { version, platforms: {} };
   const assetNames = ['latest.json', 'SHA256SUMS.txt'];
+  for (const suffix of ['x64-portable.zip','x64-portable.zip.sig','aarch64.dmg','x64.dmg']) {
+    assetNames.push(`Cockpit.Tools.Clean_${version}_${suffix}`);
+  }
   for (const [target, name] of Object.entries(names)) {
     manifest.platforms[target] = {
       signature: 'test-signature',
@@ -38,6 +42,8 @@ for (const [label, mutate] of [
   ['missing signature', (f) => { f.release.assets = f.release.assets.filter((a) => !a.name.endsWith('.exe.sig')); }],
   ['missing checksums', (f) => { f.release.assets = f.release.assets.filter((a) => a.name !== 'SHA256SUMS.txt'); }],
   ['draft', (f) => { f.release.isDraft = true; }],
+  ...['arm64-setup.exe', 'x64-portable.zip', 'x64-portable.zip.sig', 'aarch64.dmg'].map((suffix) =>
+    ['missing ' + suffix, (f) => { f.release.assets = f.release.assets.filter(a => !a.name.endsWith(suffix)); }]),
   ['Linux attachment', (f) => { f.release.assets.push({ name: 'latest-linux-x86_64-deb.json', state: 'uploaded', size: 1 }); }],
   ['Linux platform', (f) => { f.manifest.platforms['linux-x86_64'] = {}; }],
   ['upstream installer URL', (f) => { f.manifest.platforms['windows-x86_64-nsis'].url = f.manifest.platforms['windows-x86_64-nsis'].url.replace(f.repo, 'jlcodes99/cockpit-tools'); }],

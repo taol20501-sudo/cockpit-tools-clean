@@ -17,7 +17,7 @@
 
 原项目版权及相关权利归原作者与贡献者所有。本修改版本继续遵循原仓库 README 声明的 CC BY-NC-SA 4.0 条款，不代表原作者官方发布或认可的版本。
 
-Windows 用户请前往本仓库的 Releases 页面下载 `.exe` 安装程序。
+Windows 用户请在 [Clean 最新发布页](https://github.com/taol20501-sudo/cockpit-tools-clean/releases/latest) 选择：普通 Intel/AMD 电脑用 `_x64-setup.exe`，ARM 电脑用 `_arm64-setup.exe`。免安装请选择 `_x64-portable.zip`，完整解压后运行 `cockpit-tools.exe`。签名文件 `.sig` 不是安装包。
 
 ---
 
@@ -71,7 +71,7 @@ Windows 用户请前往本仓库的 Releases 页面下载 `.exe` 安装程序。
 - **统一账号入口**：从账号页打开启动弹框，选择 Antigravity、Antigravity IDE 或官方 CLI（`agy`）。可以仅切号，也可以切号后启动。CLI 支持指定工作目录。
 - **共享登录**：IDE 2.6 起，默认 IDE、采用系统凭据的 App 和使用 Google 登录的 `agy` 可以共用登录凭据。旧版 IDE 使用独立的本地登录状态。
 - **CLI 独立登录**：选择账号 → Antigravity CLI → 勾选「为 CLI 使用独立登录」→「独立启动」。可在桌面端保持账号 A，同时用账号 B、C 分别运行官方 `agy`（1.5.22 起）。每个账号使用单独的主目录、配置、历史和本地登录文件，工作目录仍可自选。移入回收站时会尝试清除该账号的独立登录文件，保留历史。已运行的进程不会被强制退出。未勾选时沿用共享登录。
-- **多种导入**：支持 OAuth 授权、Refresh Token、插件同步
+- **账号导入**：支持 OAuth 授权、Refresh Token 和插件同步。粘贴令牌、批量文本或导入 JSON 时自动识别授权方式。优先用官方 `agy` 刷新并核对账号。若未安装或版本过低，旧版或未标明授权方式的令牌会通过 Google OAuth 刷新，再向 Google 查询账号邮箱。统一授权仍需 `agy`。
 - **唤醒任务**：定时唤醒 AI 模型，提前触发配额重置周期
 
 > ![Antigravity IDE Accounts](docs/images/antigravity_list.png)
@@ -398,7 +398,7 @@ Grok CLI 默认实例通常直接沿用官方 `~/.grok` 目录，启动时不设
 前往 [Cockpit Tools Clean Releases](https://github.com/taol20501-sudo/cockpit-tools-clean/releases) 下载对应系统的安装包：
 
 *   **macOS**: `.dmg` (Apple Silicon & Intel)
-*   **Windows**: `.msi` (推荐) 或 `.exe`
+*   **Windows**: x64 安装版（EXE / MSI）、ARM64 安装版（EXE）或 x64 免安装版（ZIP）。便携版更新时请下载新 ZIP 完整解压；账号与配置仍保存在 Windows 用户目录。
 *   **Linux**: 仅保留历史版本安装包，新版 Clean 不再构建或提供 Linux 自动更新。
 
 ### Homebrew 说明 (macOS)

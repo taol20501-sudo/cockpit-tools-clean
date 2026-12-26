@@ -89,7 +89,8 @@ jobs:
           mkdir -p resume-assets
           gh release download "v${VERSION}" --dir resume-assets \
             --pattern '*_x64-setup.exe*' --pattern '*_x64_en-US.msi*' \
-            --pattern 'latest-windows-x86_64-*.json'
+            --pattern '*_arm64-setup.exe*' --pattern '*_x64-portable.zip*' \
+            --pattern 'latest-windows-*.json'
           node scripts/release/verify_reused_windows.cjs resume-assets "${VERSION}"
           echo 'reuse_windows=true' >> "$GITHUB_OUTPUT"
 
@@ -202,26 +203,45 @@ jobs:
             published-at.txt
 
   build-windows:
-    name: "🏗️ Build: Windows"
+    name: "🏗️ Build: Windows ${{ matrix.arch }}"
     needs: prepare-release
     if: needs.prepare-release.outputs.reuse_windows != 'true'
-    runs-on: windows-latest
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: msi,nsis
+            updater_targets: windows-x86_64-msi,windows-x86_64-nsis
+          - arch: arm64
+            platform: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+            updater_targets: windows-aarch64-nsis
     permissions:
       contents: write
     env:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.prepare-release.outputs.version }}
+      WINDOWS_TARGET: ${{ matrix.target }}
+      WINDOWS_BUNDLES: ${{ matrix.bundles }}
+      WINDOWS_UPDATER_TARGETS: ${{ matrix.updater_targets }}
     steps:
       - name: 📥 Checkout repository
         uses: actions/checkout@v4
 
       - name: 🦀 Rust setup
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: 🦀 Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          key: windows-release
+          key: windows-release-${{ matrix.arch }}
 
       - name: ⚙️ Node.js setup
         uses: actions/setup-node@v4
@@ -251,7 +271,13 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          npx tauri build --ci
+          node scripts/tauri.cjs build --ci --target "${WINDOWS_TARGET}" --bundles "${WINDOWS_BUNDLES}"
+
+      - name: Verify desktop and bundled CLI runtime dependencies
+        shell: pwsh
+        run: |
+          $release = "target/$env:WINDOWS_TARGET/release"
+          ./scripts/release/verify-windows-runtime.ps1 -Executable "$release/cockpit-tools.exe","$release/cockpit-cli.exe"
 
       - name: 📥 Download release metadata
         uses: actions/download-artifact@v4
@@ -265,8 +291,22 @@ jobs:
           set -euo pipefail
           node scripts/release/stage_release_assets.cjs \
             --platform windows \
-            --assets-dir "target/release/bundle" \
+            --assets-dir "target/${WINDOWS_TARGET}/release/bundle" \
             --output-dir "release-assets"
+
+      - name: Package and sign the Clean portable ZIP
+        if: matrix.arch == 'x64'
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          node scripts/release/build_windows_portable.cjs --version "${VERSION}" \
+            --release-dir "target/${WINDOWS_TARGET}/release" --output-dir release-assets
+          archive="release-assets/Cockpit.Tools.Clean_${VERSION}_x64-portable.zip"
+          node node_modules/@tauri-apps/cli/tauri.js signer sign --app-version "${VERSION}" "${archive}"
+          test -s "${archive}.sig"
 
       - name: 📤 Upload Windows release assets
         env:
@@ -293,7 +333,7 @@ jobs:
             --assets-dir "release-assets" \
             --notes-file "release-metadata/release-notes.md" \
             --published-at "$(cat release-metadata/published-at.txt)" \
-            --targets "windows-x86_64-msi,windows-x86_64-nsis" \
+            --targets "${WINDOWS_UPDATER_TARGETS}" \
             --output-dir "target-manifests"
           node scripts/release/upload_release_assets.cjs "v${VERSION}" target-manifests/*.json
 
@@ -553,6 +593,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          node scripts/release/verify_reused_windows.cjs release-assets "${VERSION}"
           node scripts/release/build_clean_latest_json.cjs \
             --version "${VERSION}" \
             --repo "${GITHUB_REPOSITORY}" \
@@ -570,6 +611,8 @@ jobs:
             .platforms["darwin-x86_64"] and
             .platforms["windows-x86_64"] and
             .platforms["windows-x86_64-nsis"] and
+            .platforms["windows-aarch64-nsis"] and
+            .platforms["windows-aarch64"] and
             ([.platforms | keys[] | select(startswith("linux-"))] | length == 0)
           ' latest.json > /dev/null
           jq -r '.platforms | keys[]' latest.json
@@ -675,7 +718,7 @@ jobs:
           node scripts/release/verify_published_updater_manifests.cjs \
             --version "${VERSION}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --targets "darwin-aarch64-app,darwin-x86_64-app,windows-x86_64-msi,windows-x86_64-nsis" \
+            --targets "darwin-aarch64-app,darwin-x86_64-app,windows-x86_64-msi,windows-x86_64-nsis,windows-aarch64-nsis" \
             --legacy
 
   update-homebrew-cask:

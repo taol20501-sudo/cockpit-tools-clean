@@ -64,6 +64,12 @@ test("every release upload uses the draft-safe retry helper", () => {
 test("Clean builds only Windows and macOS and stages all supported installers", () => {
   assert.doesNotMatch(workflow, /build-linux|setup-go/);
   assert.match(jobBody("build-windows", "build-macos-aarch64"), /windows-x86_64-msi,windows-x86_64-nsis/);
+  const windows = jobBody("build-windows", "build-macos-aarch64");
+  assert.match(windows, /platform: windows-11-arm[\s\S]*target: aarch64-pc-windows-msvc[\s\S]*bundles: nsis[\s\S]*updater_targets: windows-aarch64-nsis/);
+  assert.match(windows, /if: matrix.arch == 'x64'[\s\S]*build_windows_portable\.cjs[\s\S]*signer sign --app-version/);
+  assert.ok(windows.includes('node scripts/tauri.cjs build --ci --target'));
+  assert.ok(jobBody("finalize-legacy-latest", "upload-checksums").includes('verify_reused_windows.cjs release-assets'));
+  assert.ok(jobBody("publish-release", "update-homebrew-cask").includes('windows-aarch64-nsis'));
   for (const [job, next, target] of [
     ["build-macos-aarch64", "build-macos-x86_64", "aarch64-apple-darwin"],
     ["build-macos-x86_64", "finalize-legacy-latest", "x86_64-apple-darwin"],

@@ -16,7 +16,9 @@ function checkCleanRelease({ version, repo, release, manifest }) {
   const assets = new Set((release.assets || [])
     .filter((asset) => asset.size > 0 && asset.state === 'uploaded')
     .map((asset) => asset.name));
-  const required = ['latest.json', 'SHA256SUMS.txt'];
+  const prefix = `Cockpit.Tools.Clean_${version}_`;
+  const required = ['latest.json', 'SHA256SUMS.txt', prefix + 'x64-portable.zip',
+    prefix + 'x64-portable.zip.sig', prefix + 'aarch64.dmg', prefix + 'x64.dmg'];
   if (Object.keys(manifest.platforms || {}).some((target) => target.startsWith('linux-'))
       || [...assets].some(isLinuxAsset)) {
     throw new Error('Clean releases now contain Windows and macOS only');
