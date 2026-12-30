@@ -45,7 +45,11 @@ if (files.length === 0) {
 console.log(`Running ${files.length} ${suite} test files.`);
 const tsxCli = path.join(__dirname, "..", "node_modules", "tsx", "dist", "cli.mjs");
 const runner = release ? [] : [tsxCli];
-const relativePaths = files.map((file) => path.relative(process.cwd(), file));
+const cwd = process.cwd();
+const relativePaths = files.map((file) => {
+  const name = path.relative(cwd, file);
+  return name.startsWith("-") ? "." + path.sep + name : name;
+});
 // Keep the expanded Windows command below the process limit even as the suite grows.
 const batches = [[]];
 let batchLength = 0;
@@ -61,7 +65,7 @@ for (const file of relativePaths) {
 
 let status = 0;
 for (const batch of batches) {
-  const result = spawnSync(process.execPath, [...runner, "--test", "--", ...batch], {
+  const result = spawnSync(process.execPath, [...runner, "--test", ...batch], {
     stdio: "inherit",
   });
   if (result.error) {

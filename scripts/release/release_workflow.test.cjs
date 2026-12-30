@@ -62,6 +62,7 @@ test("every release upload uses the draft-safe retry helper", () => {
 });
 
 test("Clean builds only Windows and macOS and stages all supported installers", () => {
+  assert.match(jobBody("build-macos-aarch64", "build-macos-x86_64"), /runs-on: macos-latest/);
   assert.doesNotMatch(workflow, /build-linux|setup-go/);
   assert.match(jobBody("build-windows", "build-macos-aarch64"), /windows-x86_64-msi,windows-x86_64-nsis/);
   const windows = jobBody("build-windows", "build-macos-aarch64");

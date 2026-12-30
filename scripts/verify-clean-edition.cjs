@@ -95,6 +95,16 @@ expectExcludes(releaseWorkflow, 'build-linux', '.github/workflows/release.yml');
 expectIncludes(releaseWorkflow, 'node scripts/release/build_clean_latest_json.cjs', '.github/workflows/release.yml');
 
 for (const [file, content] of topLevelReadmes) {
+  const guide = 'docs/' + file.replace('README', 'guide');
+  expectIncludes(content, '[NOTICE](NOTICE)', file);
+  for (const path of [file, guide]) {
+    const text = read(path);
+    expectIncludes(text, '_arm64-setup.exe', path);
+    expectIncludes(text, 'x64-portable.zip', path);
+    expectExcludes(text, '| Linux |', path);
+    expectExcludes(text, 'jlcodes99/cockpit-tools/releases', path);
+    expectExcludes(text, 'brew tap jlcodes99/cockpit-tools', path);
+  }
   expectIncludes(content, 'taol20501-sudo/cockpit-tools-clean/releases', file);
   expectExcludes(content, 'jlcodes99/cockpit-tools/releases', file);
   expectExcludes(content, 'brew tap jlcodes99/cockpit-tools', file);
@@ -105,10 +115,17 @@ for (const [file, content] of topLevelReadmes) {
 }
 
 const desktopAnnouncement = read('src-tauri/src/modules/announcement.rs');
+const announcementCenter = read('src/components/AnnouncementCenter.tsx');
+const announcementStore = read('src/stores/useAnnouncementStore.ts');
+expect(!/\bautoPopup(?!\s*=\{false\})(?=[\s=>])/.test(announcementCenter.match(/<AnnouncementSurface\b[\s\S]*?\/>/g)?.join('\n') ?? ''), 'Automatic announcement popup enabled');
+expectIncludes(announcementStore, '...snapshot, popupAnnouncement: null', 'src/stores/useAnnouncementStore.ts');
+expectExcludes(announcementStore, 'item.popup', 'src/stores/useAnnouncementStore.ts');
+expectExcludes(desktopAnnouncement, 'read_top_right_ad_state(', 'src-tauri/src/modules/announcement.rs');
+expectExcludes(desktopAnnouncement, 'read_sponsor_module_state(', 'src-tauri/src/modules/announcement.rs');
 const coreAnnouncement = read('crates/cockpit-core/src/modules/announcement.rs');
 const remoteConfig = read('src-tauri/src/modules/remote_config.rs');
 const settingsPage = read('src/pages/SettingsPage.tsx');
-const settingsView = read('src/pages/SettingsPageView.tsx');
+const settingsView = read('src/pages/settings/SettingsAboutPanel.tsx');
 const updaterNotes = read('src/utils/updaterReleaseNotes.ts');
 const topRightStore = read('src/stores/useTopRightAdStore.ts');
 const sponsorStore = read('src/stores/useSponsorStore.ts');
@@ -137,10 +154,12 @@ expectIncludes(
 expectIncludes(
   settingsView,
   'https://github.com/taol20501-sudo/cockpit-tools-clean/issues',
-  'src/pages/SettingsPageView.tsx',
+  'src/pages/settings/SettingsAboutPanel.tsx',
 );
-expectExcludes(settingsView, 'docs/DONATE', 'src/pages/SettingsPageView.tsx');
-expectExcludes(settingsView, "t('settings.about.sponsor", 'src/pages/SettingsPageView.tsx');
+for (const file of ['src/pages/settings/SettingsAboutPanel.tsx', 'src/pages/SettingsPageView.tsx']) {
+  expectExcludes(read(file), 'docs/DONATE', file);
+  expectExcludes(read(file), "t('settings.about.sponsor", file);
+}
 expectExcludes(settingsPage, 'jlcodes99/cockpit-tools/blob/main/docs/DONATE', 'src/pages/SettingsPage.tsx');
 expectExcludes(updaterNotes, 'jlcodes99/cockpit-tools/releases', 'src/utils/updaterReleaseNotes.ts');
 expectIncludes(updaterNotes, 'taol20501-sudo/cockpit-tools-clean/releases', 'src/utils/updaterReleaseNotes.ts');

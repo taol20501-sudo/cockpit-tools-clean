@@ -8,7 +8,16 @@ const { spawnSync } = require('node:child_process');
 function normalize(text, file) {
   const value = text.replace(/\r\n/g, '\n');
   if (/^README(?:\.en|\.pt-br|\.ko)?\.md$/.test(file)) {
-    return value.replace(/^## (?:Sponsors|赞助商|Patrocinadores|Sponsor|☕ 赞助项目|Patrocínio|스폰서|후원)[ \t]*\n[\s\S]*?(?=^## |$(?![\s\S]))/gm, '');
+    const stripped = value.replace(/^## (?:Sponsors|赞助商|Patrocinadores|Sponsor|☕ 赞助项目|Patrocínio|스폰서|후원)[ \t]*\n[\s\S]*?(?=^## |^<a name="quick-start">|$(?![\s\S]))/gm, '');
+    if (!stripped.startsWith('<h1 ')) return stripped;
+    // v1.7 uses a compact HTML header and a common desktop package table.
+    // Leave upstream credit links alone outside the header and downloads.
+    return stripped.replace(' Cockpit Tools</h1>', ' Cockpit Tools Clean</h1>')
+      .replace(/^[^\n]*alt="GitHub (?:stars|downloads|release|issues)"[^\n]*$/gm,
+        line => line.replaceAll('jlcodes99/cockpit-tools', 'taol20501-sudo/cockpit-tools-clean'))
+      .replaceAll('github.com/jlcodes99/cockpit-tools/releases', 'github.com/taol20501-sudo/cockpit-tools-clean/releases')
+      .replace(/^\| Linux \| [^\n]*\.AppImage[^\n]*\n/gm, '')
+      .replace(/^<details>\n<summary>[^\n]*Homebrew[^\n]*\n[^<]*?brew tap jlcodes99\/cockpit-tools[^<]*?<\/details>\n\n/gm, '');
   }
   if (file === 'src/utils/apikeyFunLinks.ts') {
     return value.replace(/(export const APIKEY_FUN_REGISTER_URL = 'https:\/\/apikey\.(?:fun|fan))\/register\?aff=[^']*(';)/g, '$1$2');
@@ -69,8 +78,8 @@ function projectReadme(text, template, file) {
 }
 
 function mergeText(base, current, incoming, file) {
-  if (readmeRegions[file] && current.includes('# Cockpit Tools Clean')) {
-    const heading = readmeRegions[file].license;
+  const heading = file === 'README.ko.md' ? '라이선스' : readmeRegions[file]?.license;
+  if (heading && (current.includes('# Cockpit Tools Clean') || current.includes(' Cockpit Tools Clean</h1>'))) {
     const upstreamLicense = (text) => {
       text = normalize(text, file);
       const [start, end] = section(text, heading);

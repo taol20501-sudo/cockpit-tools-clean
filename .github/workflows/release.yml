@@ -342,7 +342,7 @@ jobs:
     # Parallel with Windows / macOS Intel after prepare (no hard platform deps).
     needs:
       - prepare-release
-    runs-on: macos-15
+    runs-on: macos-latest
     permissions:
       contents: write
     env:

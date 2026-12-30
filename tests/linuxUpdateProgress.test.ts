@@ -203,7 +203,7 @@ test('isInAppUpdateSupported gates out Linux unknown installs while keeping supp
   );
 });
 
-test('portable updates use the Clean ZIP starting at 1.6.9, never an installer', () => {
+test('portable updates use the Clean ZIP starting at 1.7.2, never an installer', () => {
   const windows = {
     platform: 'windows', linux_install_kind: 'unknown', linux_managed_install_supported: false,
     updater_target: 'windows-x86_64-nsis',
@@ -211,7 +211,7 @@ test('portable updates use the Clean ZIP starting at 1.6.9, never an installer',
   const raw = { url: 'https://example.invalid/installer.exe' };
   const portable = { ...windows, windows_portable: true };
   assert.equal(canInstallUpdateInAppForRuntime(portable, true), false);
-  for (const release of ['1.6.9', 'v1.6.10', '1.7.0', '2.0.0']) {
+  for (const release of ['1.7.2', 'v1.7.10', '1.8.0', '2.0.0']) {
     const tag = release.replace(/^v/, '');
     assert.equal(resolveUpdaterDownloadUrl(release, raw, true),
       `https://github.com/taol20501-sudo/cockpit-tools-clean/releases/download/v${tag}/Cockpit.Tools.Clean_${tag}_x64-portable.zip`);

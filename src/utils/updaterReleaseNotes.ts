@@ -116,7 +116,7 @@ export function resolveUpdaterDownloadUrl(
     const tag = version.trim().replace(/^v/, '');
     const [major, minor, patch] = tag.split('.').map(Number);
     if (/^\d+\.\d+\.\d+$/.test(tag) &&
-        (major > 1 || (major === 1 && (minor > 6 || (minor === 6 && patch >= 9))))) {
+        (major > 1 || (major === 1 && (minor > 7 || (minor === 7 && patch >= 2))))) {
       return `https://github.com/taol20501-sudo/cockpit-tools-clean/releases/download/v${tag}/Cockpit.Tools.Clean_${tag}_x64-portable.zip`;
     }
     return tag ? `${GITHUB_RELEASE_TAG_BASE_URL}${encodeURIComponent(tag)}` : 'https://github.com/taol20501-sudo/cockpit-tools-clean/releases/latest';

@@ -24,6 +24,20 @@ test('does not discard unrelated conflicts', () => {
 test('rejects unapproved merge paths', () => {
   assert.throws(() => normalize('text', 'src/App.tsx'), /Unsupported/);
 });
+test('v1.7 README updates keep the new guide, Clean downloads, footer and license review', () => {
+  const file = 'README.en.md';
+  const base = execFileSync('git', ['show', '1398996c2:' + file], { encoding: 'utf8' });
+  const clean = normalize(base, file) + '\n[NOTICE](NOTICE)\n';
+  const next = base.replace('## Feature tour', '## New features');
+  const merged = mergeText(base, clean, next, file);
+  assert.match(merged, /Cockpit Tools Clean<\/h1>/);
+  assert.match(merged, /taol20501-sudo\/cockpit-tools-clean\/releases\/latest/);
+  assert.match(merged, /name="quick-start"/);
+  assert.match(merged, /## New features/);
+  assert.match(merged, /\[NOTICE\]\(NOTICE\)/);
+  assert.doesNotMatch(merged, /register\?aff=|docs\/DONATE|brew tap jlcodes99|jlcodes99\/cockpit-tools\/releases|\| Linux \|/);
+  assert.throws(() => mergeText(base, clean, next.replace('CC BY-NC-SA 4.0', 'changed'), file), /Upstream license changed/);
+});
 test('replays December release conflicts with Clean branding and settings preserved', () => {
   const read = (ref, file) => execFileSync('git', ['show', `${ref}:${file}`], { encoding: 'utf8' });
   for (const file of ['README.md', 'README.en.md', 'src/pages/SettingsPageView.tsx']) {
